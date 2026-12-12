@@ -12,10 +12,13 @@ interface TabMessageSession {
   ready?: boolean;
   frameIds?: number[];
   fillFrameIds?: number[];
+  resumeFrameId?: number;
 }
 
 interface FillPreviewResponse {
   items: FillPreviewItem[];
+  additions: string[];
+  hasResumeInput: boolean;
   detectedCount?: number;
 }
 
@@ -137,15 +140,17 @@ function App() {
         payload: { resumeId: selectedResume?.id || null },
       }, messageSession);
       if (!preview.success) throw new Error(preview.error || '无法生成填写预览');
-      if (preview.data?.items?.length) {
+      if (preview.data && (preview.data.items.length || preview.data.additions.length || preview.data.hasResumeInput)) {
         const lines = preview.data.items.slice(0, 12)
           .map(item => `${item.label}：${item.value}`);
         const remaining = preview.data.items.length - lines.length;
         const confirmed = window.confirm(
-          `准备填写 ${preview.data.items.length} 项：\n\n${lines.join('\n')}`
+          (lines.length ? `当前可填写 ${preview.data.items.length} 项\n\n${lines.join('\n')}` : '')
           + (remaining > 0 ? `\n……另有 ${remaining} 项` : '')
-          + `\n\n本次简历：${selectedResume ? `${selectedResume.category}｜${selectedResume.fileName}` : '不自动上传'}`
-          + '\n\n确认写入吗？写入后可使用“撤销上次填充”。'
+          + (preview.data.additions.length ? `\n\n确认后还会尝试展开并填写\n${preview.data.additions.join('\n')}` : '')
+          + (selectedResume && preview.data.hasResumeInput
+            ? `\n\n将选择简历 ${selectedResume.fileName}，网站可能立即上传文件。` : '\n\n本次不自动选择附件。')
+          + '\n\n确认填写吗？撤销只恢复页面字段，无法撤回已上传的文件或删除新增行。'
         );
         if (!confirmed) return;
       }
@@ -191,10 +196,19 @@ function App() {
         throw new Error('No active tab');
       }
 
+      const session: TabMessageSession = {};
+      if (selectedResume) {
+        const preview = await sendMessageToActiveTab<FillPreviewResponse>(tab.id, {
+          type: 'PREVIEW_FILL', payload: { resumeId: selectedResume.id },
+        }, session);
+        if (!preview.success) throw new Error(preview.error || '无法检查简历附件');
+        if (preview.data?.hasResumeInput
+          && !window.confirm(`将选择简历 ${selectedResume.fileName}，网站可能立即上传文件。确认开始 AI 填充吗？`)) return;
+      }
       const response = await sendMessageToActiveTab(tab.id, {
         type: 'START_AI_PAGE_FILL',
         payload: { resumeId: selectedResume?.id || null },
-      });
+      }, session);
 
       if (!response.success) {
         alert('AI 扫描填充失败：' + (response.error || '未知错误'));
@@ -354,9 +368,25 @@ function App() {
       const frameIds = message.type === 'FILL_FORM' && activeSession.fillFrameIds?.length
         ? activeSession.fillFrameIds
         : activeSession.frameIds;
+      // 所有 frame 共享一次操作的编号。弹窗重开后从页面读取最后一次实际产生改动的编号。
+      let fillId = Date.now();
+      if (message.type === 'UNDO_LAST_FILL' && frameIds.length > 1) {
+        const states = await Promise.all(frameIds.map(frameId =>
+          MessageService.sendMessageToTab<{ lastFillId: number }>(tabId, { type: 'PING_CONTENT' }, { frameId })));
+        fillId = Math.max(0, ...states.map(state => state.data?.lastFillId || 0));
+      }
+      const frameMessage = (frameId: number): Message => {
+        if (message.type === 'FILL_FORM' || message.type === 'START_AI_PAGE_FILL') {
+          return { ...message, payload: { ...message.payload, fillId, allowResume: activeSession.resumeFrameId === frameId } };
+        }
+        if (message.type === 'UNDO_LAST_FILL' && frameIds.length > 1) {
+          return { ...message, payload: { fillId } };
+        }
+        return message;
+      };
       const frameResponses = await Promise.all(frameIds.map(async frameId => ({
         frameId,
-        response: await MessageService.sendMessageToTab<any>(tabId, message, { frameId }),
+        response: await MessageService.sendMessageToTab<any>(tabId, frameMessage(frameId), { frameId }),
       })));
       const successes = frameResponses.filter(item => item.response.success);
       if (successes.length === 0) return frameResponses[0]?.response as MessageResponse<T>;
@@ -382,15 +412,23 @@ function App() {
         return { success: true, data: { count } as T };
       }
       if (message.type === 'PREVIEW_FILL') {
+        // 一个页面可能有多个 iframe，只有整页唯一可选的简历框才允许写入。
+        const resumeCount = successes.reduce((total, item) => total + (item.response.data?.resumeInputCount || 0), 0);
+        activeSession.resumeFrameId = resumeCount === 1
+          ? successes.find(item => item.response.data?.hasResumeInput)?.frameId : undefined;
         activeSession.fillFrameIds = successes
-          .filter(item => Number(item.response.data?.detectedCount || 0) > 0 || item.response.data?.items?.length > 0 || item.response.data?.hasResumeInput)
+          .filter(item => item.response.data?.detectedCount || item.response.data?.items?.length
+            || item.response.data?.additions?.length || item.response.data?.hasResumeInput)
           .map(item => item.frameId);
         const items = successes.flatMap(item => item.response.data?.items || []);
+        const additions = successes.flatMap(item => item.response.data?.additions || []);
         const detectedCount = successes.reduce(
           (total, item) => total + Number(item.response.data?.detectedCount || 0),
           0,
         );
-        return { success: true, data: { items, detectedCount } as T };
+        return { success: true, data: {
+          items, detectedCount, additions, hasResumeInput: activeSession.resumeFrameId !== undefined,
+        } as T };
       }
       return { success: true };
     };
@@ -403,6 +441,7 @@ function App() {
       activeSession.ready = false;
       activeSession.frameIds = undefined;
       activeSession.fillFrameIds = undefined;
+      activeSession.resumeFrameId = undefined;
       const reconnect = await ensurePageReady();
       if (reconnect.success) {
         activeSession.ready = true;

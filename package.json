@@ -1,7 +1,7 @@
 {
   "name": "offerconsole",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "OfferConsole —— 你的校招求职控制台：简历库管理、网申表单自动填写、投递进度跟踪（Chrome/Edge 扩展，MV3）",
   "author": "TLE-11",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "test:application-records:ui": "tsx --test src/popup/applicationRecordsEntry.test.tsx src/application-records/App.test.tsx src/options/ApplicationRecordsSection.test.tsx",
     "test:application-records": "npm run test:application-records:core && npm run test:application-records:ui",
     "test:options": "tsx --test src/options/ApplicationRecordsSection.test.tsx",
-    "test:sidepanel": "tsx --test src/sidepanel/basicInfo.test.ts src/sidepanel/ProfileSections.test.ts src/sidepanel/navigation.test.ts src/utils/fieldMatcher.test.ts",
+    "test:sidepanel": "tsx --test src/sidepanel/basicInfo.test.ts src/sidepanel/ProfileSections.test.ts src/sidepanel/navigation.test.ts src/utils/fieldMatcher.test.ts src/content/educationFill.test.ts src/content/resumeUpload.test.ts",
     "test": "node --experimental-strip-types --test src/shared/backup-sync.test.ts src/shared/packageScripts.test.ts src/shared/learnedFields.test.ts src/shared/studyCheckIns.test.ts src/shared/resumes.test.ts src/utils/resume-parse.test.ts src/utils/dateValue.test.ts src/utils/dropdownOption.test.ts src/services/llm/fieldMatchingCache.test.ts src/services/llm/visionCapabilities.test.ts src/services/llm/llm-service.test.ts src/services/llm/piiRedaction.test.ts src/services/feishu/feishuSync.test.ts src/services/llm/visualRegionFill.test.ts src/background/visualRegionFill.test.ts src/background/contentScriptConnection.test.ts src/content/visualRegionFill.test.ts src/content/controlSemantics.test.ts src/content/progressiveFill.test.ts src/content/infoOverlay.test.ts src/offscreen/imageCrop.test.ts src/parsers/offscreen-routing.test.ts src/content/pageScan.test.ts && npm run test:sidepanel && npm run test:application-records",
     "preview": "vite preview"
   },

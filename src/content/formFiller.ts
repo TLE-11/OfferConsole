@@ -1,5 +1,6 @@
 import { findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
-import type { DetectedField, FillPreviewItem, LearnedFieldValue, UserProfile } from '../shared/types';
+import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
+import { canSelectResume, resumeMimeType } from './resumeUpload';
 import { FieldType } from '../shared/types';
 import { GENDER_OPTIONS } from '../shared/constants';
 import { adaptDateValue, areEquivalentDates, findDateOptionIndex } from '../utils/dateValue';
@@ -63,16 +64,21 @@ const PROJECT_FIELD_TYPES = new Set<FieldType>([
   FieldType.PROJECT_TECHNOLOGIES,
 ]);
 
+type UndoValue = string | boolean | number | File | null;
+type RepeatedSection = Exclude<FormSection, 'personal'>;
+
 export class FormFiller {
-  private previousValues = new Map<
-    HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-    { value: string; checked?: boolean; selectedIndex?: number }
-  >();
+  private previousValues = new Map<FormControl, { before: UndoValue; after: UndoValue }>();
+  private currentFillId = Date.now();
+  lastFillId = 0;
+  changeCount = 0;
   private written = new Set<FormControl>();
   private failures = new Map<Element, FillFailure>();
 
-  beginFillSession(): void {
-    this.previousValues.clear();
+  beginFillSession(fillId = Date.now()): void {
+    // 等第一次真实改动再替换撤销记录，重复点击或取消选区都不丢失上次操作。
+    this.currentFillId = fillId;
+    this.changeCount = 0;
     this.failures.clear();
     this.written.clear();
   }
@@ -88,6 +94,12 @@ export class FormFiller {
 
   getLastFailures(): FillFailure[] {
     return Array.from(this.failures.values()).filter(item => item.element.isConnected);
+  }
+
+  // 本地缺少对应教育资料时留给人工复核，不能让整页 AI 再从其他学历猜值。
+  canAutoFillField(element: FormControl): boolean {
+    const failure = this.failures.get(element);
+    return !failure || !EDUCATION_FIELD_TYPES.has(failure.fieldType as FieldType) || Boolean(failure.attemptedValue);
   }
 
   markUnresolvedField(
@@ -143,25 +155,45 @@ export class FormFiller {
     return typeof resolved === 'string' && resolved.trim() ? resolved : entry.value;
   }
 
-  async undoLastFill(): Promise<number> {
+  private rememberChange(element: FormControl, before: UndoValue, after: UndoValue): void {
+    if (before === after) return;
+    if (!this.changeCount) {
+      this.previousValues.clear();
+      this.lastFillId = this.currentFillId;
+    }
+    this.changeCount++;
+    const previous = this.previousValues.get(element);
+    this.previousValues.set(element, { before: previous ? previous.before : before, after });
+  }
+
+  async undoLastFill(fillId = this.lastFillId): Promise<number> {
+    // 同一页的其他 frame 可能只参与了更早的填写，不能一起撤销。
+    if (fillId < this.lastFillId) return 0;
+    if (fillId !== this.lastFillId) this.previousValues.clear();
+    this.lastFillId = 0;
     let restored = 0;
-    for (const [element, snapshot] of Array.from(this.previousValues.entries()).reverse()) {
-      if (!element.isConnected) continue;
-      if (element instanceof HTMLInputElement && snapshot.checked !== undefined) {
-        element.checked = snapshot.checked;
-      }
-      if (element instanceof HTMLSelectElement && snapshot.selectedIndex !== undefined) {
-        element.selectedIndex = snapshot.selectedIndex;
-      } else if (element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
-        if (snapshot.value) {
-          await this.fillGenericCombobox(element, snapshot.value);
+    for (const [element, { before, after }] of Array.from(this.previousValues.entries()).reverse()) {
+      // 只撤销插件仍然保有的改动，不覆盖用户后续的手动修正或另选的文件。
+      if (!element.isConnected || this.readUndoValue(element) !== after) continue;
+      if (element instanceof HTMLInputElement && before === null && element.type === 'file') {
+        if (element.files?.length !== 1) continue;
+        element.value = '';
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+        element.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (element instanceof HTMLInputElement && typeof before === 'boolean') {
+        element.checked = before;
+        this.triggerEvents(element);
+      } else if (element instanceof HTMLSelectElement && typeof before === 'number') {
+        element.selectedIndex = before;
+        this.triggerEvents(element);
+      } else if (typeof before === 'string' && !(element instanceof HTMLSelectElement)) {
+        if (before && element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
+          await this.fillGenericCombobox(element, before);
         } else {
-          this.fillInputField(element, '');
+          this.fillInputField(element, before);
         }
-      } else if (!(element instanceof HTMLInputElement && ['radio', 'checkbox'].includes(element.type))) {
-        this.fillInputField(element as HTMLInputElement | HTMLTextAreaElement, snapshot.value);
       }
-      this.triggerEvents(element);
+      if (this.readUndoValue(element) !== before) continue;
       restored++;
     }
     this.previousValues.clear();
@@ -169,9 +201,10 @@ export class FormFiller {
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
   async prepareDynamicSections(profile: UserProfile): Promise<void> {
-    await this.ensureRows('education', profile.education.length);
-    await this.ensureRows('experience', profile.experience.length);
-    await this.ensureRows('projects', profile.projects.length);
+    for (const section of ['education', 'experience', 'projects'] as const) {
+      const target = this.getDynamicSection(section, profile);
+      if (target) await this.ensureRows(section, target.module, target.names.length);
+    }
   }
 
   async fillElementValues(
@@ -236,21 +269,23 @@ export class FormFiller {
     profile: UserProfile,
     learnedValues: Record<string, LearnedFieldValue>,
   ) {
-    const educationIndexes: Partial<Record<FieldType, number>> = {};
     const rows = this.getRepeatedSectionIndexes(fields);
+    const educationIndexes = this.getEducationIndexes(fields, rows, profile);
     return fields.flatMap(field => {
       const { element } = field;
       const type = field.fieldType as FieldType;
-      const ordinal = this.getNextEducationIndex(type, educationIndexes);
       if (!element.isConnected || getLogicalControlValue(element)) return [];
       const row = rows.get(field);
-      const education = ordinal === undefined ? undefined
-        : this.resolveEducationIndexForElement(element, profile, row ?? ordinal);
+      const education = educationIndexes.get(field);
       const experience = EXPERIENCE_FIELD_TYPES.has(type) ? row : undefined;
       const project = PROJECT_FIELD_TYPES.has(type) ? row : undefined;
-      if (this.isExhaustedRepeatedField(type, profile, education, experience, project)) return [];
-      const learned = this.getLearnedValue(learnedValues[this.getFieldSignature(element)], profile);
-      const value = learned || this.getValueForField(type, profile, education, experience, project);
+      if (experience !== undefined && experience >= profile.experience.length) return [];
+      if (project !== undefined && project >= profile.projects.length) return [];
+      const entry = learnedValues[this.getFieldSignature(element)];
+      const learnedRow = entry?.profilePath?.match(/^education\[(\d+)\]/);
+      const learned = learnedRow && Number(learnedRow[1]) !== education ? '' : this.getLearnedValue(entry, profile);
+      const value = education === -1 ? null
+        : learned || this.getValueForField(type, profile, education, experience, project);
       return [{ element, fieldType: type, value, side: getDateRangeSide(element) }];
     });
   }
@@ -326,46 +361,89 @@ export class FormFiller {
     )).some(choice => choice.checked);
   }
 
-  private async ensureRows(section: Exclude<FormSection, 'personal'>, target: number): Promise<void> {
-    if (target === 0) return;
+  private countRows(module: HTMLElement, section: RepeatedSection): number {
     const anchor = {
       education: FieldType.SCHOOL,
       experience: FieldType.COMPANY,
       projects: FieldType.PROJECT_NAME,
     }[section];
-    const countRows = (module: HTMLElement) => Array.from(module.querySelectorAll<FormControl>(
+    return Array.from(module.querySelectorAll<FormControl>(
       'input:not([type="hidden"]), textarea, select',
     )).filter(element => element.getClientRects().length && this.getMatchedFieldType(element) === anchor).length;
+  }
 
-    let module = findSectionModule(section);
+  private findAddButton(module: HTMLElement) {
+    return Array.from(module.querySelectorAll('button')).find(button => {
+      const text = button.textContent?.trim() || '';
+      return /^(?:[+＋]\s*)?(?:添加|新增|add\b|new\b)/i.test(text)
+        && !/删除|移除|remove|delete|提交|submit/i.test(text)
+        && (!button.form || button.type === 'button')
+        && button.getClientRects().length && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+    });
+  }
+
+  private findNoExperienceCheckbox(module: HTMLElement) {
+    return Array.from(module.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      .find(box => !box.disabled && (box.checked || box.getAttribute('aria-checked') === 'true')
+        && /(?:没有|暂无|无)(?:实习|工作|经历)/.test(this.getCheckboxLabel(box)));
+  }
+
+  private getDynamicSection(section: RepeatedSection, profile: UserProfile) {
+    if (!profile[section].length) return;
+    const module = findSectionModule(section);
     if (!module) return;
+    if (section === 'experience') return { module, names: profile.experience.map(item => item.company) };
+    if (section === 'projects') return { module, names: profile.projects.map(item => item.name) };
+    const hint = this.getEnclosingEducationLevel(module);
+    const names = profile.education.filter(item => !hint || this.educationLevel(item) === hint).map(item => item.school);
+    return names.length ? { module, names } : undefined;
+  }
+
+  // 还没渲染的行无法逐字段预览。只列出待展开的资料，确认后才点击页面按钮。
+  previewDynamicSections(profile: UserProfile): string[] {
+    const additions: string[] = [];
+    for (const [section, label] of [
+      ['education', '教育经历'],
+      ['experience', '工作经历'],
+      ['projects', '项目经历'],
+    ] as const) {
+      const target = this.getDynamicSection(section, profile);
+      if (!target) continue;
+      const { module, names } = target;
+      const none = section === 'experience' && this.findNoExperienceCheckbox(module);
+      if (none) additions.push('取消勾选“无实习或工作经历”');
+      if (!none && !this.findAddButton(module)) continue;
+      for (const name of names.slice(this.countRows(module, section))) {
+        additions.push(name ? label + ' · ' + name : label);
+      }
+    }
+    return additions;
+  }
+
+  private async ensureRows(section: RepeatedSection, initialModule: HTMLElement, target: number): Promise<void> {
+    let module: HTMLElement | undefined = initialModule;
     if (section === 'experience') {
-      const none = Array.from(module.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-        .find(box => /(?:没有|暂无|无)(?:实习|工作|经历)/.test(this.getCheckboxLabel(box)));
-      if (none && !none.disabled && (none.checked || none.getAttribute('aria-checked') === 'true')) {
+      const none = this.findNoExperienceCheckbox(module);
+      if (none) {
+        const checked = none.checked;
         none.click();
         await this.waitFor(() => !none.checked && none.getAttribute('aria-checked') !== 'true', 600);
+        this.rememberChange(none, checked, none.checked);
         module = findSectionModule(section);
         if (!module) return;
       }
     }
 
     for (let attempt = 0; attempt < target; attempt++) {
-      const before = countRows(module);
+      const before = this.countRows(module, section);
       if (before >= target) break;
-      const add = Array.from(module.querySelectorAll('button')).find(button => {
-        const text = button.textContent?.trim() || '';
-        return /^(?:[+＋]\s*)?(?:添加|新增|add\b|new\b)/i.test(text)
-          && !/删除|移除|remove|delete|提交|submit/i.test(text)
-          && (!button.form || button.type === 'button')
-          && button.getClientRects().length && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
-      });
+      const add = this.findAddButton(module);
       if (!add) break;
       add.click();
       // 等待真实行数增加。按钮未生效时停止，避免重试制造大量空行。
       const advanced = await this.waitFor(() => {
         const current = module?.isConnected ? module : findSectionModule(section);
-        return Boolean(current && countRows(current) > before);
+        return Boolean(current && this.countRows(current, section) > before);
       }, 1200);
       if (!advanced) break;
       module = findSectionModule(section);
@@ -424,44 +502,76 @@ export class FormFiller {
     });
   }
 
-  private getNextEducationIndex(
-    fieldType: FieldType,
-    educationIndexes: Partial<Record<FieldType, number>>
-  ): number | undefined {
-    if (!EDUCATION_FIELD_TYPES.has(fieldType)) return undefined;
-
-    const index = educationIndexes[fieldType] ?? 0;
-    educationIndexes[fieldType] = index + 1;
-    return index;
-  }
-
-  private resolveEducationIndexForElement(
-    element: Element,
+  private getEducationIndexes(
+    fields: DetectedField[],
+    rows: Map<DetectedField, number>,
     profile: UserProfile,
-    fallbackIndex: number,
-  ): number {
-    const hint = this.getEducationLevelHint(element);
-    if (!hint) return fallbackIndex;
+  ): Map<DetectedField, number> {
+    // 同一行共享学校、学历和专业。独立的“最高学历”等字段另外按同类字段计数。
+    const groups = new Map<number | DetectedField, { members: DetectedField[]; levels: Set<string>; school: string }>();
+    for (const field of fields) {
+      if (!EDUCATION_FIELD_TYPES.has(field.fieldType as FieldType)) continue;
+      const key = rows.get(field) ?? field;
+      const group = groups.get(key) ?? { members: [], levels: new Set<string>(), school: '' };
+      group.members.push(field);
+      const hint = this.getEducationLevelHint(field.element);
+      if (hint) group.levels.add(hint);
+      const heading = this.getEnclosingEducationLevel(field.element.parentElement);
+      if (heading) group.levels.add(heading);
+      if (field.fieldType === FieldType.SCHOOL || field.fieldType === FieldType.DEGREE) {
+        const value = getLogicalControlValue(field.element);
+        const text = value && field.element instanceof HTMLSelectElement
+          ? field.element.selectedOptions[0]?.text || value : value;
+        if (field.fieldType === FieldType.SCHOOL) {
+          group.school = normalizeComparable(text);
+        } else {
+          const selected = this.classifyEducationLevel(text);
+          if (selected) group.levels.add(selected);
+        }
+      }
+      groups.set(key, group);
+    }
 
-    const matches = profile.education
-      .map((education, index) => ({ index, level: this.classifyEducationLevel(`${education.degree} ${education.academicDegree || ''}`) }))
-      .filter(item => item.level === hint);
-    return matches[fallbackIndex]?.index ?? matches[0]?.index ?? fallbackIndex;
+    const indexes = new Map<DetectedField, number>();
+    const records = profile.education.map((item, index) => ({
+      index, school: normalizeComparable(item.school), level: this.educationLevel(item),
+    }));
+    const used = new Map<string, Set<number>>();
+    // 先保留已填学校的记录，再分配有学历要求的行，最后按资料顺序填空行。
+    const ordered = [...groups.entries()].sort(([, a], [, b]) =>
+      Number(Boolean(b.school)) - Number(Boolean(a.school)) || b.levels.size - a.levels.size);
+    for (const [key, group] of ordered) {
+      const scope = typeof key === 'number' ? 'rows' : key.fieldType;
+      const taken = used.get(scope) ?? new Set<number>();
+      const matches = records.filter(({ school, level }) => (!group.school || group.school === school) && (
+        !group.levels.size || (group.levels.size === 1 && level !== null && group.levels.has(level))
+      ));
+      // 同校多段经历仍需学历消除歧义，不能仅因另一行先占用了一条就猜测剩余的记录。
+      const index = group.school && matches.length !== 1 ? -1
+        : matches.find(item => !taken.has(item.index))?.index ?? -1;
+      if (index !== -1) taken.add(index);
+      used.set(scope, taken);
+      for (const member of group.members) indexes.set(member, index);
+    }
+    return indexes;
   }
 
-  private getEducationLevelHint(element: Element): string | null {
-    const identifiers = FieldMatcher.extractIdentifiers(
-      element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-    );
-    const direct = this.classifyEducationLevel(
-      `${identifiers.name} ${identifiers.id} ${identifiers.placeholder} ${identifiers.labelText}`,
-    );
-    if (direct) return direct;
+  private educationLevel(item: UserProfile['education'][number]): string | null {
+    return this.classifyEducationLevel(`${item.degree} ${item.academicDegree || ''}`);
+  }
 
-    let current: Element | null = element.parentElement;
-    for (let depth = 0; current && depth < 7; depth += 1, current = current.parentElement) {
+  private getEducationLevelHint(element: FormControl): string | null {
+    const identifiers = FieldMatcher.extractIdentifiers(element);
+    // 单选组首个选项的 id、标签（例如“本科”）并不代表整组的目标学历。
+    return this.classifyEducationLevel(isChoiceControl(element)
+      ? `${identifiers.name} ${getChoiceQuestion(element)}`
+      : `${identifiers.name} ${identifiers.id} ${identifiers.placeholder} ${identifiers.labelText}`);
+  }
+
+  private getEnclosingEducationLevel(current: Element | null): string | null {
+    for (let depth = 0; current && current !== document.body && depth < 7; depth += 1, current = current.parentElement) {
       const ownLabels = Array.from(current.children)
-        .filter(child => /^(H[1-6]|LEGEND)$/.test(child.tagName) || child.getAttribute('role') === 'heading')
+        .filter(child => /^(H[1-6]|LEGEND)$/.test(child.tagName) || child.matches('[role="heading"], [class*="title" i]'))
         .map(child => child.textContent || '')
         .join(' ');
       // 下拉选项和相邻卡片的文字不能作为当前学历的依据。
@@ -476,7 +586,7 @@ export class FormFiller {
     const text = value.toLowerCase().replace(/博士研究生/g, '博士').replace(/\s+/g, ' ');
     const levels = [
       { key: 'phd', pattern: /博士|ph\.?d|doctorate/ },
-      { key: 'master', pattern: /硕士|研究生|master|postgraduate|(?:^|[^a-z])graduate(?:[^a-z]|$)/ },
+      { key: 'master', pattern: /硕士|研究生|master|postgraduate|(?:^|[^a-z])graduate(?![\s_.-]*(?:date|year|time|month))(?:[^a-z]|$)/ },
       { key: 'bachelor', pattern: /本科|学士|bachelor|undergraduate/ },
       { key: 'associate', pattern: /大专|专科|associate/ },
       { key: 'highschool', pattern: /高中|中专|high school/ },
@@ -496,7 +606,7 @@ export class FormFiller {
       if (!members.length) continue;
       const anchors = members.filter(field => field.fieldType === anchor);
       // 单独的最高学历等字段仍按自己的出现次序匹配。
-      if (anchor === FieldType.SCHOOL && anchors.length < 2) continue;
+      if (anchor === FieldType.SCHOOL && !anchors.length) continue;
 
       const controls = members.map(field => field.element);
       const identities = new Map(members.map(field => [field.element, field.fieldType]));
@@ -521,19 +631,6 @@ export class FormFiller {
       });
     }
     return indexes;
-  }
-
-  private isExhaustedRepeatedField(
-    fieldType: FieldType,
-    profile: UserProfile,
-    educationIndex: number | undefined,
-    experienceIndex: number | undefined,
-    projectIndex: number | undefined,
-  ): boolean {
-    if (EDUCATION_FIELD_TYPES.has(fieldType)) return educationIndex !== undefined && educationIndex >= profile.education.length;
-    if (EXPERIENCE_FIELD_TYPES.has(fieldType)) return experienceIndex !== undefined && experienceIndex >= profile.experience.length;
-    if (PROJECT_FIELD_TYPES.has(fieldType)) return projectIndex !== undefined && projectIndex >= profile.projects.length;
-    return false;
   }
 
   // 根据字段类型获取对应的值
@@ -582,10 +679,10 @@ export class FormFiller {
         return education?.school || null;
 
       case FieldType.COLLEGE:
-        return education?.college || this.inferCollege(education?.school, education?.major) || null;
+        return education?.college || null;
 
       case FieldType.EDUCATION_TYPE:
-        return education?.educationType || '统招全日制';
+        return education?.educationType || null;
 
       case FieldType.MAJOR:
         return education?.major || null;
@@ -598,7 +695,7 @@ export class FormFiller {
         return education?.degree || null;
 
       case FieldType.ACADEMIC_DEGREE:
-        return education?.academicDegree || this.inferAcademicDegree(education?.degree) || null;
+        return education?.academicDegree || null;
 
       case FieldType.GPA:
         return education?.gpa || null;
@@ -674,26 +771,6 @@ export class FormFiller {
     return `${year}-${month}`;
   }
 
-  private inferCollege(school?: string, major?: string): string {
-    if (school === '北京大学' && major === '计算机科学与技术') {
-      return '信息科学技术学院';
-    }
-    if (school === '浙江大学' && major === '软件工程') {
-      return '软件学院';
-    }
-    if (school === '北京市第四中学') {
-      return '理科实验班';
-    }
-    return '';
-  }
-
-  private inferAcademicDegree(degree?: string): string {
-    if (/博士/.test(degree || '')) return '博士';
-    if (/硕士|研究生/.test(degree || '')) return '硕士';
-    if (/本科|学士/.test(degree || '')) return '学士';
-    return '';
-  }
-
   // 标准化性别值
   private normalizeGender(gender: string): string | null {
     if (!gender) return null;
@@ -719,7 +796,18 @@ export class FormFiller {
     value: string
   ): Promise<boolean> {
     if (!element.isConnected || element.disabled) return false;
-    this.capturePreviousValue(element);
+    const controls = isChoiceControl(element) ? getChoiceGroup(element) : [element];
+    const before = controls.map(control => this.readUndoValue(control));
+    try {
+      return await this.writeField(element, value);
+    } finally {
+      controls.forEach((control, index) => {
+        this.rememberChange(control, before[index], this.readUndoValue(control));
+      });
+    }
+  }
+
+  private async writeField(element: FormControl, value: string): Promise<boolean> {
     const adaptedValue = this.adaptValueForElement(element, value);
     if (element instanceof HTMLInputElement && ['radio', 'checkbox'].includes(element.type)) {
       return this.fillChoiceField(element, adaptedValue);
@@ -751,22 +839,10 @@ export class FormFiller {
       && element.getAttribute('aria-invalid') !== 'true';
   }
 
-  private capturePreviousValue(
-    element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-  ): void {
-    if (this.previousValues.has(element)) return;
-    this.previousValues.set(element, {
-      value: this.readElementValue(element),
-      checked: element instanceof HTMLInputElement ? element.checked : undefined,
-      selectedIndex: element instanceof HTMLSelectElement ? element.selectedIndex : undefined,
-    });
-  }
-
-  private readElementValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): string {
-    if (isChoiceControl(element)) return getLogicalControlValue(element);
-    if (element instanceof HTMLSelectElement) {
-      return element.options[element.selectedIndex]?.text?.trim() || element.value;
-    }
+  private readUndoValue(element: FormControl): UndoValue {
+    if (element instanceof HTMLInputElement && ['radio', 'checkbox'].includes(element.type)) return element.checked;
+    if (element instanceof HTMLSelectElement) return element.selectedIndex;
+    if (element instanceof HTMLInputElement && element.type === 'file') return element.files?.[0] ?? null;
     if (element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
       const trigger = element.closest<HTMLElement>(
         '.ud__select__selector, [role="combobox"], .ant-select, .el-select, .MuiAutocomplete-root, .react-select__control, .semi-select, .arco-select, [class*="cascader" i]'
@@ -824,7 +900,6 @@ export class FormFiller {
 
     if (element.type === 'radio') {
       const target = targets[0];
-      this.capturePreviousValue(target);
       if (!target.checked) target.click();
       if (!target.checked) {
         target.checked = true;
@@ -837,7 +912,6 @@ export class FormFiller {
     for (const choice of choices) {
       const shouldCheck = targets.includes(choice);
       if (choice.checked === shouldCheck) continue;
-      this.capturePreviousValue(choice);
       choice.click();
       if (choice.checked !== shouldCheck) {
         choice.checked = shouldCheck;
@@ -1247,53 +1321,19 @@ export class FormFiller {
     });
   }
 
-  // 上传简历文件
-  async uploadResume(
-    fileInput: HTMLInputElement,
-    fileData: string,
-    fileName: string
-  ): Promise<void> {
-    try {
-      // 将 base64 转换为 Blob
-      const blob = this.base64ToBlob(fileData);
-
-      // 创建 File 对象
-      const file = new File([blob], fileName, { type: blob.type });
-
-      // 创建 DataTransfer 对象
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
-
-      // 设置文件
-      fileInput.files = dataTransfer.files;
-
-      // 触发 change 事件
-      this.triggerEvents(fileInput);
-
-      console.log(`Resume uploaded: ${fileName}`);
-    } catch (error) {
-      console.error('Failed to upload resume:', error);
-      throw error;
-    }
-  }
-
-  // 将 base64 转换为 Blob
-  private base64ToBlob(base64Data: string): Blob {
-    // 提取 MIME 类型和数据
-    const parts = base64Data.split(',');
-    const mimeMatch = parts[0].match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
-    const base64String = parts[1] || parts[0];
-
-    // 解码 base64
-    const binaryString = atob(base64String);
-    const bytes = new Uint8Array(binaryString.length);
-
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-
-    return new Blob([bytes], { type: mime });
+  async uploadResume(fileInput: HTMLInputElement, resume: ResumeInfo): Promise<void> {
+    // 预览后页面可能重新渲染，用户也可能已经手动选择了文件。
+    if (!canSelectResume(fileInput, resume)) throw new Error('简历控件已变化或不接受该文件');
+    const binary = atob(resume.fileData.slice(resume.fileData.indexOf(',') + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const file = new File([bytes], resume.fileName, { type: resumeMimeType(resume) });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    fileInput.files = transfer.files;
+    this.rememberChange(fileInput, null, file);
+    fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
   }
 }
 

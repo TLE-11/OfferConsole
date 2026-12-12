@@ -14,7 +14,14 @@ import { normalizeUserProfile } from './storage.ts';
 import { normalizeStudyCheckIns, validateStudyCheckIns } from './studyCheckIns.ts';
 
 export const BACKUP_SCHEMA_VERSION = 1;
-export const MAX_BACKUP_BYTES = 20 * 1024 * 1024;
+// 三份 5 MiB 简历经 Base64 编码后，连同旧版兼容的 resume 字段约占 27 MiB。
+const MAX_BACKUP_MIB = 32;
+export const MAX_BACKUP_BYTES = MAX_BACKUP_MIB * 1024 * 1024;
+export const BACKUP_SIZE_ERROR = `备份文件超过 ${MAX_BACKUP_MIB} MiB 上限`;
+
+function exceedsBackupLimit(json: string): boolean {
+  return json.length > MAX_BACKUP_BYTES || new TextEncoder().encode(json).byteLength > MAX_BACKUP_BYTES;
+}
 
 type PlainObject = Record<string, unknown>;
 
@@ -235,7 +242,9 @@ export function createBackupDocument(
 }
 
 export function serializeBackup(document: BackupDocument): string {
-  return JSON.stringify(document, null, 2);
+  const json = JSON.stringify(document, null, 2);
+  if (exceedsBackupLimit(json)) throw new Error(BACKUP_SIZE_ERROR);
+  return json;
 }
 
 export function migrateBackupDocument(value: PlainObject): BackupParseResult {
@@ -256,8 +265,8 @@ export function normalizeBackupDocument(document: BackupDocument): BackupDocumen
 }
 
 export function parseAndValidateBackup(rawJson: string): BackupParseResult {
-  if (new TextEncoder().encode(rawJson).byteLength > MAX_BACKUP_BYTES) {
-    return failure('FILE_TOO_LARGE', '备份文件超过 20 MiB 上限');
+  if (exceedsBackupLimit(rawJson)) {
+    return failure('FILE_TOO_LARGE', BACKUP_SIZE_ERROR);
   }
 
   let value: unknown;

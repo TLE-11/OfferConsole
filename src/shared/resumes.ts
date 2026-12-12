@@ -37,8 +37,7 @@ function normalizeEducation(
     educationType: value.educationType || '',
     major: value.major || '',
     majorCategory: value.majorCategory || '',
-    degree: normalizeEducationLevel(value.degree),
-    academicDegree: value.academicDegree || inferAcademicDegree(value.degree),
+    ...normalizeEducationDegrees(value),
     startDate: value.startDate || '',
     endDate: value.endDate || '',
     gpa: value.gpa || '',
@@ -46,11 +45,13 @@ function normalizeEducation(
   };
 }
 
-function inferAcademicDegree(degree?: string): string {
-  if (/博士/.test(degree || '')) return '博士';
-  if (/硕士|研究生/.test(degree || '')) return '硕士';
-  if (/本科|学士/.test(degree || '')) return '学士';
-  return '';
+export function normalizeEducationDegrees(value: Partial<EducationInfo>) {
+  // 旧资料可能把“工学学士”等学位存在 degree 里。只有学历层次时不能推断已获得相应学位。
+  const raw = value.degree?.trim() || '';
+  return {
+    degree: normalizeEducationLevel(raw),
+    academicDegree: value.academicDegree || (/(?:学士|硕士|博士)$/.test(raw) ? raw : ''),
+  };
 }
 
 function normalizeEducationLevel(degree?: string): string {
@@ -67,15 +68,21 @@ function mergeEducationWithFallback(
 ): EducationInfo[] {
   if (selectedEducation.length === 0) return fallbackEducation;
 
-  return selectedEducation.map((selected, index) => {
+  const used = new Set<EducationInfo>();
+  return selectedEducation.map(selected => {
+    const school = normalizeRecordKeyPart(selected.school);
     const selectedLevel = normalizeEducationLevel(selected.degree);
-    const fallback = fallbackEducation.find(item => (
-      Boolean(selected.school && item.school)
-      && selected.school.trim().toLowerCase() === item.school.trim().toLowerCase()
-    )) || fallbackEducation.find(item => (
-      Boolean(selectedLevel) && normalizeEducationLevel(item.degree) === selectedLevel
-    )) || fallbackEducation[index];
-    if (!fallback) return selected;
+    const matches = fallbackEducation.filter(item => {
+      const otherSchool = normalizeRecordKeyPart(item.school);
+      const otherLevel = normalizeEducationLevel(item.degree);
+      if (school && otherSchool && school !== otherSchool) return false;
+      if (selectedLevel && otherLevel && selectedLevel !== otherLevel) return false;
+      return Boolean((school && otherSchool) || (selectedLevel && otherLevel));
+    });
+    // 只有唯一且不冲突的记录才可补全，避免其他学校、其他学历的学院和学习形式串入。
+    if (matches.length !== 1 || used.has(matches[0])) return selected;
+    const [fallback] = matches;
+    used.add(fallback);
 
     const merged = { ...fallback, ...selected };
     for (const key of Object.keys(fallback) as Array<keyof EducationInfo>) {
