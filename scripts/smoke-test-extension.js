@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -33,6 +34,35 @@ const server = createServer((request, response) => {
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (request.url === '/frame') {
     response.end('<!doctype html><html><body><label for="city">现居地</label><input id="city" name="currentAddress"></body></html>');
+    return;
+  }
+  if (request.url === '/dynamic') {
+    const dates = `<div data-form-field-name="start_end_time">
+      <input type="month" aria-label="开始时间"><input type="month" aria-label="结束时间">
+    </div>`;
+    const job = `<div class="row"><input name="company_name" aria-label="公司名称"><input name="position" aria-label="职位">${dates}</div>`;
+    response.end(`<!doctype html><html><body><form id="dynamic"><section>
+      <h1>网申资料</h1>
+      <section><h2>教育经历</h2><div class="row"><input name="school" aria-label="学校">${dates}</div><button type="button">添加</button></section>
+      <section><h2>实习经历</h2>${job}${job}</section>
+      <section><h2>项目经历</h2><div class="row"><input name="project_name" aria-label="项目名称">${dates}</div><button type="button">添加</button></section>
+      <section id="contact"><h2>基本信息</h2>
+        <label>电话<input name="emergency_phone" type="tel" required></label>
+        <label>手机验证码<input name="phone_code" required></label>
+      </section>
+    </section></form><script>
+      for (const button of document.querySelectorAll('button')) {
+        const template = button.previousElementSibling.cloneNode(true);
+        button.onclick = () => setTimeout(() => button.before(template.cloneNode(true)), 30);
+      }
+      document.querySelector('input[type=month]').value = '2018-08';
+      document.querySelector('[name=company_name]').oninput = event => {
+        const position = event.target.nextElementSibling;
+        const replacement = position.cloneNode(false);
+        replacement.dataset.recreated = 'true';
+        position.replaceWith(replacement);
+      };
+    </script></body></html>`);
     return;
   }
   response.end(`<!doctype html><html><head><title>Job ApplyMate smoke</title><style>button,input,select,strong,span{font-size:42px!important;line-height:3!important}</style></head><body>
@@ -99,9 +129,8 @@ const pageUrl = `http://127.0.0.1:${address.port}/`;
 const debugPort = address.port + 1;
 const profileDir = mkdtempSync(join(tmpdir(), 'job-applymate-smoke-'));
 const browser = spawn(browserPath, [
+  '--headless=new',
   '--disable-gpu',
-  '--start-minimized',
-  '--window-position=-32000,-32000',
   '--window-size=800,600',
   '--no-first-run',
   '--no-default-browser-check',
@@ -183,6 +212,86 @@ async function captureRuntimeDiagnostics(webSocketUrl) {
   socket.send(JSON.stringify({ id: 91, method: 'Runtime.enable', params: {} }));
   socket.send(JSON.stringify({ id: 92, method: 'Page.enable', params: {} }));
   return { messages, close: () => socket.close() };
+}
+
+async function checkDynamicFill(page, worker) {
+  // 单独导航，隔离前面重复注入的消息监听器和“填写并记住”的测试资料。
+  const url = new URL('/dynamic', pageUrl).href;
+  await sendCdpCommand(page, 'Page.navigate', { url });
+  let ready = false;
+  for (let i = 0; i < 40 && !ready; i++) {
+    ready = await evaluate(page, `Boolean(document.querySelector('#dynamic') &&
+      Array.from(document.querySelectorAll('style')).some(style => style.textContent.includes('@keyframes slideIn')))`);
+    if (!ready) await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(ready, '动态表单未加载插件');
+  const tabId = await evaluate(worker, `(async () => {
+    await chrome.storage.local.set({ settings: {}, userProfile: {
+      personal: { phone: '13800002222', email: 'late@example.com' },
+      education: [
+        { school: '甲大学', startDate: '2018-09', endDate: '2022-06' },
+        { school: '乙大学', startDate: '2022-09', endDate: '2025-06' }
+      ],
+      experience: [
+        { company: '甲公司', position: '研发', startDate: '2023-05', endDate: '2023-08' },
+        { company: '乙公司', position: '测试', startDate: '2024-01', endDate: '2024-03' }
+      ],
+      projects: [
+        { name: '甲项目', startDate: '2021-03', endDate: '2021-09' },
+        { name: '乙项目', startDate: '2024-05', endDate: '2024-10' }
+      ]
+    } });
+    return (await chrome.tabs.query({ url: ${JSON.stringify(url)} }))[0]?.id;
+  })()`);
+  assert.ok(tabId, '未找到动态表单页');
+  // 模拟连接恢复时重复注入。若有多个监听器，它们会同时点击添加按钮。
+  await evaluate(worker, `chrome.scripting.executeScript({
+    target: { tabId: ${tabId}, frameIds: [0] }, files: ['content.js']
+  })`);
+  const send = type => evaluate(worker, `chrome.tabs.sendMessage(${tabId}, {
+    type: '${type}', payload: { resumeId: null, reusePreview: true }
+  }, { frameId: 0 })`);
+  const rows = [
+    ['甲大学', '2018-08', '2022-06'], ['乙大学', '2022-09', '2025-06'],
+    ['甲公司', '研发', '2023-05', '2023-08'], ['乙公司', '测试', '2024-01', '2024-03'],
+    ['甲项目', '2021-03', '2021-09'], ['乙项目', '2024-05', '2024-10'],
+  ];
+  for (const first of [true, false]) {
+    const preview = await send('PREVIEW_FILL');
+    assert.ok(preview?.success, JSON.stringify(preview));
+    const expected = first ? rows.flat().filter(value => value !== '2018-08') : [];
+    assert.deepEqual(preview.data.items.map(item => item.value), expected, '预览应按行列出待填项，排除已填日期');
+    if (first) {
+      await evaluate(page, `document.querySelector('#contact').insertAdjacentHTML('beforeend',
+        '<label>邮箱<input type="email" name="email"></label>')`);
+    }
+    const fill = await send('FILL_FORM');
+    assert.ok(fill?.success, JSON.stringify(fill));
+    const actual = await evaluate(page, `({
+      rows: Array.from(document.querySelectorAll('#dynamic .row'), row => Array.from(row.querySelectorAll('input'), input => input.value)),
+      contact: Array.from(document.querySelectorAll('#contact input'), input => input.value),
+      recreated: document.querySelector('[data-recreated]')?.value
+    })`);
+    assert.deepEqual(actual, { rows, contact: ['', '', 'late@example.com'], recreated: '研发' });
+    assert.equal(fill.data.filledCount, first ? expected.length + 1 : 0, '首轮包含后加载的邮箱，第二轮没有新增写入');
+    assert.equal(fill.data.pendingCount, 1, '只需补紧急联系电话，验证码由用户处理');
+    assert.equal(fill.data.uploadedCount, 0);
+  }
+
+  // 有些页面按顺序平铺控件，每个 label 只包一个字段，职位也可能排在公司前面。
+  for (const [fragment, values] of [
+    ['<label>公司<input name="company"></label><label>职位<input name="position"></label>', ['甲公司', '研发', '乙公司', '测试']],
+    ['<input aria-label="职位"><input aria-label="公司">', ['研发', '甲公司', '测试', '乙公司']],
+  ]) {
+    const html = '<section><h2>工作经历</h2>' + fragment.repeat(2) + '</section>';
+    await evaluate(page, `document.querySelector('#dynamic').innerHTML = ${JSON.stringify(html)}`);
+    const preview = await send('PREVIEW_FILL');
+    assert.deepEqual(preview.data.items.map(item => item.value), values, '平铺经历预览错行');
+    const fill = await send('FILL_FORM');
+    assert.equal(fill.data.filledCount, 4);
+    assert.deepEqual(await evaluate(page, "Array.from(document.querySelectorAll('#dynamic input'), input => input.value)"), values);
+  }
+  console.log('✓ 平铺经历按条目对应，兼容独立标签及职位在公司之前的布局');
 }
 
 try {
@@ -302,6 +411,7 @@ try {
       success: Boolean(preview?.success && fill?.success),
       previewCount: preview?.data?.items?.length || 0,
       previewItems: preview?.data?.items || [],
+      uploadedCount: fill?.data?.uploadedCount,
       durationMs: Math.round(performance.now() - startedAt),
       error: preview?.error || fill?.error
     };
@@ -309,6 +419,7 @@ try {
   if (!quickFill?.success || Number(quickFill.previewCount || 0) < 2) {
     throw new Error(`真实浏览器快速填充失败：${JSON.stringify(quickFill)}`);
   }
+  assert.equal(quickFill.uploadedCount, 1, '应报告本次写入的简历附件数量');
   const filledValues = await evaluate(webSocketUrl, `({
     name: document.querySelector('#name')?.value,
     email: document.querySelector('#email')?.value,
@@ -533,6 +644,9 @@ try {
     || learnedEmergency?.learnedValue !== '13800001111' || !learnedEmergency?.hasRule) {
     throw new Error(`缺失信息学习未完整保存：${JSON.stringify({ answerSaved, learnedEmergency })}`);
   }
+  await checkDynamicFill(webSocketUrl, serviceWorker.webSocketDebuggerUrl);
+  console.log('✓ 教育、实习、项目按行填充并保留手填日期，重复操作不增行、不重复写入');
+  console.log('✓ 新增邮箱和重建的职位可填，紧急电话与手机验证码保持空白，回报实际填写与待补数量');
   console.log('✓ content.js 在真实浏览器表单页中成功初始化');
   console.log(`✓ 真实浏览器识别到 ${detection.data.count} 个可填字段`);
   console.log(`✓ 真实浏览器快速填充成功（${quickFill.durationMs}ms）`);

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { MessageService } from '../shared/message';
-import type { FillPreviewItem, Message, MessageResponse, UserProfile } from '../shared/types';
+import type { FillPreviewItem, FillResult, Message, MessageResponse, UserProfile } from '../shared/types';
 import type { LLMConfig } from '../services/llm/types';
 import { getResumeLibrary } from '../shared/resumes.ts';
 import { StudyCheckInCard } from './StudyCheckInCard.tsx';
@@ -136,7 +136,8 @@ function App() {
         type: 'PREVIEW_FILL',
         payload: { resumeId: selectedResume?.id || null },
       }, messageSession);
-      if (preview.success && preview.data?.items?.length) {
+      if (!preview.success) throw new Error(preview.error || '无法生成填写预览');
+      if (preview.data?.items?.length) {
         const lines = preview.data.items.slice(0, 12)
           .map(item => `${item.label}：${item.value}`);
         const remaining = preview.data.items.length - lines.length;
@@ -149,22 +150,28 @@ function App() {
         if (!confirmed) return;
       }
 
-      const response = await sendMessageToActiveTab(tab.id, {
+      const response = await sendMessageToActiveTab<FillResult & { failedFrames: number }>(tab.id, {
         type: 'FILL_FORM',
         payload: {
-          reusePreview: true,
           resumeId: selectedResume?.id || null,
         },
       }, messageSession);
 
-      if (response.success) {
-        alert('表单填充成功！');
+      if (response.success && response.data) {
+        const { filledCount, pendingCount, uploadedCount, uploadFailures, failedFrames } = response.data;
+        alert([
+          filledCount ? `已填写 ${filledCount} 项` : '没有新增填写项',
+          uploadedCount && `已选择简历 ${uploadedCount} 处`,
+          pendingCount && `${pendingCount} 项需核对`,
+          uploadFailures && `${uploadFailures} 处简历选择失败`,
+          failedFrames && `${failedFrames} 个页面区域未能填写`,
+        ].filter(Boolean).join('，'));
       } else {
         alert('填充失败：' + (response.error || '未知错误'));
       }
     } catch (error) {
       console.error('Fill form error:', error);
-      alert('填充表单时出错');
+      alert(error instanceof Error ? error.message : '填充表单时出错');
     } finally {
       setFilling(false);
     }
@@ -354,13 +361,29 @@ function App() {
       const successes = frameResponses.filter(item => item.response.success);
       if (successes.length === 0) return frameResponses[0]?.response as MessageResponse<T>;
 
+      if (message.type === 'FILL_FORM') {
+        const result = {
+          filledCount: 0, pendingCount: 0, uploadedCount: 0, uploadFailures: 0,
+          failedFrames: frameResponses.length - successes.length,
+        };
+        for (const { response } of successes) {
+          if (!response.data) {
+            result.failedFrames++;
+            continue;
+          }
+          for (const key of ['filledCount', 'pendingCount', 'uploadedCount', 'uploadFailures'] as const) {
+            result[key] += response.data[key] || 0;
+          }
+        }
+        return { success: true, data: result as T };
+      }
       if (message.type === 'DETECT_FIELDS' || message.type === 'UNDO_LAST_FILL') {
         const count = successes.reduce((total, item) => total + Number(item.response.data?.count || 0), 0);
         return { success: true, data: { count } as T };
       }
       if (message.type === 'PREVIEW_FILL') {
         activeSession.fillFrameIds = successes
-          .filter(item => Number(item.response.data?.detectedCount || 0) > 0 || item.response.data?.items?.length > 0)
+          .filter(item => Number(item.response.data?.detectedCount || 0) > 0 || item.response.data?.items?.length > 0 || item.response.data?.hasResumeInput)
           .map(item => item.frameId);
         const items = successes.flatMap(item => item.response.data?.items || []);
         const detectedCount = successes.reduce(

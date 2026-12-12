@@ -1,4 +1,5 @@
 import type { DetectedField } from '../shared/types';
+import { getDateRangeSide, getElementSection } from './formSections';
 import { FieldType } from '../shared/types';
 import { FieldMatcher } from '../utils/fieldMatcher';
 import {
@@ -96,7 +97,7 @@ export class FormDetector {
     }
 
     // 匹配字段类型
-    const { fieldType, confidence } = FieldMatcher.matchFieldType(
+    let { fieldType, confidence } = FieldMatcher.matchFieldType(
       identifiers.name,
       identifiers.id,
       identifiers.placeholder,
@@ -105,6 +106,19 @@ export class FormDetector {
       identifiers.autocomplete,
       identifiers.contextText,
     );
+
+    // 两端共用 start_end_time，不能用容器名称推断每个输入框的方向。
+    const side = getDateRangeSide(element);
+    if (side && !FieldMatcher.isThirdPartyContact(
+      identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.contextText,
+    )) {
+      const section = getElementSection(element);
+      const start = side === 'start';
+      if (section === 'education') fieldType = start ? FieldType.EDUCATION_START_DATE : FieldType.GRADUATION_DATE;
+      if (section === 'experience') fieldType = start ? FieldType.START_DATE : FieldType.END_DATE;
+      if (section === 'projects') fieldType = start ? FieldType.PROJECT_START_DATE : FieldType.PROJECT_END_DATE;
+      if (section && section !== 'personal') confidence = 1;
+    }
 
     if (confidence >= 0.5 && fieldType !== FieldType.UNKNOWN) {
       this.detectedFields.push({

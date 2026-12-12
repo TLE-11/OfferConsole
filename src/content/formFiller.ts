@@ -1,3 +1,4 @@
+import { findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, UserProfile } from '../shared/types';
 import { FieldType } from '../shared/types';
 import { GENDER_OPTIONS } from '../shared/constants';
@@ -12,6 +13,7 @@ import {
 import { FieldMatcher } from '../utils/fieldMatcher';
 import { getChineseFieldLabel } from '../shared/fieldLabels.ts';
 import {
+  type FormControl,
   getChoiceGroup,
   getChoiceLabel,
   getChoiceQuestion,
@@ -21,8 +23,6 @@ import {
   isChoiceControl,
   normalizeComparable,
 } from './controlSemantics';
-
-export type FillSection = 'all' | 'personal' | 'education' | 'experience' | 'projects';
 
 export interface FillFailure {
   element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
@@ -68,15 +68,26 @@ export class FormFiller {
     HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
     { value: string; checked?: boolean; selectedIndex?: number }
   >();
+  private written = new Set<FormControl>();
   private failures = new Map<Element, FillFailure>();
 
   beginFillSession(): void {
     this.previousValues.clear();
     this.failures.clear();
+    this.written.clear();
+  }
+
+  private recordSuccess(element: FormControl): void {
+    this.written.add(element);
+    this.failures.delete(element);
+  }
+
+  getFilledCount(): number {
+    return Array.from(this.written).filter(element => element.isConnected && getLogicalControlValue(element)).length;
   }
 
   getLastFailures(): FillFailure[] {
-    return Array.from(this.failures.values());
+    return Array.from(this.failures.values()).filter(item => item.element.isConnected);
   }
 
   markUnresolvedField(
@@ -111,6 +122,7 @@ export class FormFiller {
       identifiers.contextText,
       element instanceof HTMLSelectElement ? getControlOptions(element).join('|') : '',
       element.type || element.tagName,
+      getDateRangeSide(element) || '',
     ]).map(value => value.trim().toLowerCase()).filter(Boolean).join('\u001f');
     let hash = 0x811c9dc5;
     for (let index = 0; index < source.length; index++) {
@@ -156,18 +168,10 @@ export class FormFiller {
     return restored;
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
-  async prepareDynamicSections(profile: UserProfile, section: FillSection = 'all'): Promise<boolean> {
-    let changed = false;
-    if (section === 'all' || section === 'education') {
-      changed = await this.ensureEducationRows(profile.education.length) || changed;
-    }
-    if (section === 'all' || section === 'experience') {
-      changed = await this.ensureExperienceRows(profile.experience.length) || changed;
-    }
-    if (section === 'all' || section === 'projects') {
-      changed = await this.ensureProjectRows(profile.projects.length) || changed;
-    }
-    return changed;
+  async prepareDynamicSections(profile: UserProfile): Promise<void> {
+    await this.ensureRows('education', profile.education.length);
+    await this.ensureRows('experience', profile.experience.length);
+    await this.ensureRows('projects', profile.projects.length);
   }
 
   async fillElementValues(
@@ -183,7 +187,7 @@ export class FormFiller {
       if (!shouldContinue()) break;
       if (!item.value) continue;
       if (await this.fillField(item.element, item.value)) {
-        this.failures.delete(item.element);
+        this.recordSuccess(item.element);
         filledCount++;
       } else {
         this.recordFailure(item.element, item.value, 'aiMatched');
@@ -226,158 +230,68 @@ export class FormFiller {
     return element.value === value;
   }
 
-  // 填充所有检测到的字段
+  // 先按完整 DOM 确定每一行的资料，最后才排除非空项。预览与写入使用同一份规则。
+  private buildFillPlan(
+    fields: DetectedField[],
+    profile: UserProfile,
+    learnedValues: Record<string, LearnedFieldValue>,
+  ) {
+    const educationIndexes: Partial<Record<FieldType, number>> = {};
+    const rows = this.getRepeatedSectionIndexes(fields);
+    return fields.flatMap(field => {
+      const { element } = field;
+      const type = field.fieldType as FieldType;
+      const ordinal = this.getNextEducationIndex(type, educationIndexes);
+      if (!element.isConnected || getLogicalControlValue(element)) return [];
+      const row = rows.get(field);
+      const education = ordinal === undefined ? undefined
+        : this.resolveEducationIndexForElement(element, profile, row ?? ordinal);
+      const experience = EXPERIENCE_FIELD_TYPES.has(type) ? row : undefined;
+      const project = PROJECT_FIELD_TYPES.has(type) ? row : undefined;
+      if (this.isExhaustedRepeatedField(type, profile, education, experience, project)) return [];
+      const learned = this.getLearnedValue(learnedValues[this.getFieldSignature(element)], profile);
+      const value = learned || this.getValueForField(type, profile, education, experience, project);
+      return [{ element, fieldType: type, value, side: getDateRangeSide(element) }];
+    });
+  }
+
   async fillForm(
     fields: DetectedField[],
     profile: UserProfile,
     learnedValues: Record<string, LearnedFieldValue> = {},
+    skip?: Set<FormControl>,
   ): Promise<void> {
-    console.log(`Filling ${fields.length} form fields`);
-
-    const educationIndexes: Partial<Record<FieldType, number>> = {};
-    const sectionIndexes: Partial<Record<FillSection, { index: number; hasAnchor: boolean }>> = {};
-    const repeatedSectionIndexes = this.getRepeatedSectionIndexes(fields);
-    const handledDateElements = await this.fillDateRangeFields(
-      fields,
-      profile,
-      learnedValues,
-      repeatedSectionIndexes,
-    );
-    const orderedFields = fields.filter(field => !handledDateElements.has(field.element));
-
-    for (const field of orderedFields) {
+    const plan = this.buildFillPlan(fields, profile, learnedValues);
+    // 范围控件先填结束端，避免触发“开始时间不能晚于结束时间”校验。
+    plan.sort((a, b) => Number(b.side === 'end') - Number(a.side === 'end'));
+    for (const { element, fieldType, value } of plan) {
+      if (skip?.has(element) || !element.isConnected || getLogicalControlValue(element)) continue;
       try {
-        const fieldType = field.fieldType as FieldType;
-        const educationIndex = this.getEducationIndexForField(field, profile, educationIndexes);
-        const experienceIndex = this.getRepeatedSectionIndex(
-          field,
-          'experience',
-          repeatedSectionIndexes,
-          sectionIndexes,
-        );
-        const projectIndex = this.getRepeatedSectionIndex(
-          field,
-          'projects',
-          repeatedSectionIndexes,
-          sectionIndexes,
-        );
-        const signature = this.getFieldSignature(field.element);
-        const learnedValue = this.getLearnedValue(learnedValues[signature], profile);
-        const value = learnedValue
-          || this.getValueForField(fieldType, profile, educationIndex, experienceIndex, projectIndex);
-        // 预览复用、页面预填和 AI 已写入的字段也必须参与索引计算；
-        // 否则第一个经历块的公司字段被过滤后，后续字段会全部回退到第 0 条经历。
-        if (getLogicalControlValue(field.element)) continue;
-        if (value !== null && value !== undefined) {
-          if (await this.fillField(field.element, value)) {
-            this.failures.delete(field.element);
-          } else if (field.element instanceof HTMLInputElement
-            && field.element.type === 'radio'
-            && this.isRadioGroupSatisfied(field.element)) {
-            this.failures.delete(field.element);
-          } else {
-            this.recordFailure(field.element, value, fieldType);
-          }
-        } else if (!this.isExhaustedRepeatedField(fieldType, profile, educationIndex, experienceIndex, projectIndex)) {
-          // 已经识别出字段语义、但候选人资料中没有答案时也进入补填窗口；
-          // 不再只处理 required，避免可见但未标必填的网申字段被静默遗漏。
-          this.recordFailure(field.element, '', fieldType);
+        if (value && await this.fillField(element, value)) {
+          this.recordSuccess(element);
+        } else if (element instanceof HTMLInputElement && element.type === 'radio' && this.isRadioGroupSatisfied(element)) {
+          this.failures.delete(element);
+        } else {
+          this.recordFailure(element, value || '', fieldType);
         }
       } catch (error) {
-        console.error(`Failed to fill field ${field.fieldType}:`, error);
+        if (element.isConnected) this.recordFailure(element, value || '', fieldType);
+        console.error(`Failed to fill field ${fieldType}:`, error);
       }
     }
-
-    console.log('Form filling completed');
   }
 
-  buildFillPreview(fields: DetectedField[], profile: UserProfile): FillPreviewItem[] {
-    const educationIndexes: Partial<Record<FieldType, number>> = {};
-    const sectionIndexes: Partial<Record<FillSection, { index: number; hasAnchor: boolean }>> = {};
-    const repeatedSectionIndexes = this.getRepeatedSectionIndexes(fields);
-    return fields.flatMap(field => {
-      const fieldType = field.fieldType as FieldType;
-      const value = this.getValueForField(
-        fieldType,
-        profile,
-        this.getEducationIndexForField(field, profile, educationIndexes),
-        this.getRepeatedSectionIndex(field, 'experience', repeatedSectionIndexes, sectionIndexes),
-        this.getRepeatedSectionIndex(field, 'projects', repeatedSectionIndexes, sectionIndexes),
-      );
-      if (!value) return [];
-      const element = field.element;
-      const label = element.getAttribute('aria-label')
-        || element.getAttribute('placeholder')
-        || element.getAttribute('name')
-        || element.id
-        || fieldType;
-      return [{ fieldType, label: label.trim(), value: this.adaptValueForElement(element, value) }];
-    });
-  }
-
-  private async fillDateRangeFields(
+  buildFillPreview(
     fields: DetectedField[],
     profile: UserProfile,
-    learnedValues: Record<string, LearnedFieldValue>,
-    repeatedSectionIndexes: Map<DetectedField, number>,
-  ): Promise<Set<Element>> {
-    const handledElements = new Set<Element>();
-    const rangeFields = fields.filter(field => this.isDateRangeField(field.fieldType as FieldType));
-    const groups = new Map<HTMLElement, DetectedField[]>();
-
-    for (const field of rangeFields) {
-      const container = field.element.closest<HTMLElement>(
-        '[data-form-field-id="start_end_time"], [data-form-field-name="start_end_time"], [data-form-field-i18n-name="起止时间"]'
-      );
-      if (!container) continue;
-
-      groups.set(container, [...(groups.get(container) || []), field]);
-    }
-
-    const fallbackIndexes: Partial<Record<FillSection, number>> = {};
-    const orderedGroups = Array.from(groups.entries()).sort(([a], [b]) => {
-      const position = a.compareDocumentPosition(b);
-      return position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    learnedValues: Record<string, LearnedFieldValue> = {},
+  ): FillPreviewItem[] {
+    return this.buildFillPlan(fields, profile, learnedValues).flatMap(({ element, fieldType, value }) => {
+      if (!value) return [];
+      const label = FieldMatcher.extractIdentifiers(element).labelText
+        || element.getAttribute('placeholder') || element.name || element.id || fieldType;
+      return [{ fieldType, label, value: this.adaptValueForElement(element, value) }];
     });
-
-    for (const [container, groupFields] of orderedGroups) {
-      const section = this.getSectionForElement(container);
-      if (section !== 'education' && section !== 'experience') continue;
-
-      const fallbackIndex = fallbackIndexes[section] ?? 0;
-      fallbackIndexes[section] = fallbackIndex + 1;
-      const groupIndex = groupFields
-        .map(field => repeatedSectionIndexes.get(field))
-        .find((index): index is number => index !== undefined);
-      const index = groupIndex ?? fallbackIndex;
-
-      const source = section === 'education'
-        ? profile.education[this.resolveEducationIndexForElement(container, profile, index)]
-        : profile.experience[index];
-      if (!source) continue;
-
-      const dates = this.getOrderedDateRange(source.startDate, source.endDate);
-      const inputs = groupFields
-        .map(field => field.element)
-        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-
-      const startInput = inputs[0];
-      const endInput = inputs[1];
-
-      // 字节日期范围组件会校验“开始时间不能晚于结束时间”。
-      // 先写右侧较晚时间，再写左侧较早时间，避免旧值触发校验回滚。
-      if (endInput && dates.end) {
-        const value = this.getLearnedValue(learnedValues[this.getFieldSignature(endInput)], profile) || dates.end;
-        if (await this.fillField(endInput, value)) handledElements.add(endInput);
-        else this.recordFailure(endInput, value, groupFields.find(field => field.element === endInput)?.fieldType || 'endDate');
-      }
-      if (startInput && dates.start) {
-        const value = this.getLearnedValue(learnedValues[this.getFieldSignature(startInput)], profile) || dates.start;
-        if (await this.fillField(startInput, value)) handledElements.add(startInput);
-        else this.recordFailure(startInput, value, groupFields.find(field => field.element === startInput)?.fieldType || 'startDate');
-      }
-    }
-    return handledElements;
   }
 
   private recordFailure(
@@ -412,123 +326,51 @@ export class FormFiller {
     )).some(choice => choice.checked);
   }
 
-  private isDateRangeField(fieldType: FieldType): boolean {
-    return [
-      FieldType.EDUCATION_START_DATE,
-      FieldType.GRADUATION_DATE,
-      FieldType.START_DATE,
-      FieldType.END_DATE,
-    ].includes(fieldType);
-  }
+  private async ensureRows(section: Exclude<FormSection, 'personal'>, target: number): Promise<void> {
+    if (target === 0) return;
+    const anchor = {
+      education: FieldType.SCHOOL,
+      experience: FieldType.COMPANY,
+      projects: FieldType.PROJECT_NAME,
+    }[section];
+    const countRows = (module: HTMLElement) => Array.from(module.querySelectorAll<FormControl>(
+      'input:not([type="hidden"]), textarea, select',
+    )).filter(element => element.getClientRects().length && this.getMatchedFieldType(element) === anchor).length;
 
-  private getSectionForElement(element: Element): FillSection | null {
-    let current: Element | null = element;
-
-    while (current && current !== document.body) {
-      const text = (current.textContent || '').replace(/\s+/g, ' ');
-      if (/教育经历|学历类型|学校名称|学院|导师|education|university|degree/i.test(text)) return 'education';
-      if (/实习经历|工作经历|没有实习经历|公司名称|职位名称|work experience|employment|employer/i.test(text)) return 'experience';
-      if (/项目经历|项目名称|项目角色|project experience|projects/i.test(text)) return 'projects';
-      if (/基本信息|手机号码|个人证件|personal information|contact information/i.test(text)) return 'personal';
-      current = current.parentElement;
+    let module = findSectionModule(section);
+    if (!module) return;
+    if (section === 'experience') {
+      const none = Array.from(module.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+        .find(box => /(?:没有|暂无|无)(?:实习|工作|经历)/.test(this.getCheckboxLabel(box)));
+      if (none && !none.disabled && (none.checked || none.getAttribute('aria-checked') === 'true')) {
+        none.click();
+        await this.waitFor(() => !none.checked && none.getAttribute('aria-checked') !== 'true', 600);
+        module = findSectionModule(section);
+        if (!module) return;
+      }
     }
 
-    return null;
-  }
-
-  private async ensureEducationRows(targetCount: number): Promise<boolean> {
-    if (targetCount <= 1) return false;
-
-    return this.ensureRows({
-      moduleKeyword: '教育经历',
-      rowFieldName: ['school', 'school_name', 'university'],
-      targetCount,
-    });
-  }
-
-  private async ensureExperienceRows(targetCount: number): Promise<boolean> {
-    if (targetCount === 0) return false;
-    let changed = false;
-
-    const internshipModule = this.findModule('实习经历');
-    const noExperienceCheckbox = internshipModule
-      ? Array.from(internshipModule.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-        .find(checkbox => /没有|暂无|无(?:实习|工作|经历)/.test(this.getCheckboxLabel(checkbox)))
-      : undefined;
-    const noExperienceSelected = noExperienceCheckbox?.checked
-      || noExperienceCheckbox?.getAttribute('aria-checked') === 'true';
-
-    if (noExperienceCheckbox && noExperienceSelected) {
-      noExperienceCheckbox.click();
-      changed = true;
-      await this.waitFor(
-        () => !noExperienceCheckbox.checked && noExperienceCheckbox.getAttribute('aria-checked') !== 'true',
-        600,
-      );
+    for (let attempt = 0; attempt < target; attempt++) {
+      const before = countRows(module);
+      if (before >= target) break;
+      const add = Array.from(module.querySelectorAll('button')).find(button => {
+        const text = button.textContent?.trim() || '';
+        return /^(?:[+＋]\s*)?(?:添加|新增|add\b|new\b)/i.test(text)
+          && !/删除|移除|remove|delete|提交|submit/i.test(text)
+          && (!button.form || button.type === 'button')
+          && button.getClientRects().length && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+      });
+      if (!add) break;
+      add.click();
+      // 等待真实行数增加。按钮未生效时停止，避免重试制造大量空行。
+      const advanced = await this.waitFor(() => {
+        const current = module?.isConnected ? module : findSectionModule(section);
+        return Boolean(current && countRows(current) > before);
+      }, 1200);
+      if (!advanced) break;
+      module = findSectionModule(section);
+      if (!module) break;
     }
-
-    return await this.ensureRows({
-      moduleKeyword: '实习经历',
-      rowFieldName: ['company', 'company_name', 'employer', 'internship_company', 'work_company'],
-      targetCount,
-    }) || changed;
-  }
-
-  private async ensureProjectRows(targetCount: number): Promise<boolean> {
-    if (targetCount <= 1) return false;
-    return this.ensureRows({
-      moduleKeyword: '项目经历',
-      rowFieldName: ['name', 'project_name', 'projectName'],
-      targetCount,
-    });
-  }
-
-  private async ensureRows(options: {
-    moduleKeyword: string;
-    rowFieldName: string | string[];
-    targetCount: number;
-  }): Promise<boolean> {
-    let changed = false;
-    for (let attempts = 0; attempts < options.targetCount + 3; attempts++) {
-      const currentCount = this.countFieldsInModule(options.moduleKeyword, options.rowFieldName);
-      if (currentCount >= options.targetCount) return changed;
-
-      const addButton = this.findAddButton(options.moduleKeyword);
-      if (!addButton) return changed;
-
-      addButton.click();
-      changed = true;
-      await this.waitFor(
-        () => this.countFieldsInModule(options.moduleKeyword, options.rowFieldName) > currentCount,
-        1200,
-      );
-    }
-    return changed;
-  }
-
-  private findModule(keyword: string): HTMLElement | null {
-    const aliases: Record<string, string[]> = {
-      教育经历: ['教育经历', '教育背景', 'Education'],
-      实习经历: ['实习经历', '工作经历', 'Work Experience', 'Employment', 'Experience'],
-      项目经历: ['项目经历', 'Projects', 'Project Experience'],
-    };
-    const terms = aliases[keyword] || [keyword];
-    const modules = Array.from(document.querySelectorAll<HTMLElement>(
-      '[class*=applyFormModuleWrapper], [class*=module], [class*=Module], [class*=card], [class*=Card], [class*=list], [class*=List], section, fieldset, [role="group"]'
-    ));
-
-    return modules
-      .filter(module => terms.some(term => (module.textContent || '').toLowerCase().includes(term.toLowerCase())))
-      .sort((a, b) => b.querySelectorAll('input, textarea, select, button').length - a.querySelectorAll('input, textarea, select, button').length)[0] || null;
-  }
-
-  private countFieldsInModule(moduleKeyword: string, _fieldName: string | string[]): number {
-    const module = this.findModule(moduleKeyword);
-    if (!module) return 0;
-
-    return Array.from(module.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
-      'input:not([type="hidden"]), textarea, select'
-    )).filter(element => this.getMatchedFieldType(element) === FieldType.COMPANY).length;
   }
 
   private getMatchedFieldType(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): FieldType {
@@ -549,22 +391,9 @@ export class FormFiller {
     return [
       checkbox.id ? root.querySelector(`label[for="${CSS.escape(checkbox.id)}"]`)?.textContent || '' : '',
       checkbox.closest('label')?.textContent || '',
-      checkbox.parentElement?.textContent || '',
+      checkbox.parentElement?.querySelectorAll('input').length === 1 ? checkbox.parentElement.textContent || '' : '',
       checkbox.getAttribute('aria-label') || '',
     ].join(' ').replace(/\s+/g, ' ').trim();
-  }
-
-  private findAddButton(moduleKeyword: string): HTMLButtonElement | null {
-    const module = this.findModule(moduleKeyword);
-    if (!module) return null;
-
-    return Array.from(module.querySelectorAll<HTMLButtonElement>('button'))
-      .find(button => {
-        const text = (button.textContent || '').trim();
-        return /(?:添加|新增|add(?:\s+another)?|new)/i.test(text)
-          && !/(?:删除|移除|remove|delete)/i.test(text)
-          && !button.disabled;
-      }) || null;
   }
 
   private wait(ms: number): Promise<void> {
@@ -606,21 +435,6 @@ export class FormFiller {
     return index;
   }
 
-  /**
-   * 招聘网站经常固定先放“研究生”再放“本科”，而用户资料的保存顺序未必一致。
-   * 字段或所属卡片明确写出学历层次时，优先按层次选中整条教育经历；没有提示才按顺序回退。
-   */
-  private getEducationIndexForField(
-    field: DetectedField,
-    profile: UserProfile,
-    educationIndexes: Partial<Record<FieldType, number>>,
-  ): number | undefined {
-    const fieldType = field.fieldType as FieldType;
-    const ordinal = this.getNextEducationIndex(fieldType, educationIndexes);
-    if (ordinal === undefined) return undefined;
-    return this.resolveEducationIndexForElement(field.element, profile, ordinal);
-  }
-
   private resolveEducationIndexForElement(
     element: Element,
     profile: UserProfile,
@@ -650,7 +464,8 @@ export class FormFiller {
         .filter(child => /^(H[1-6]|LEGEND)$/.test(child.tagName) || child.getAttribute('role') === 'heading')
         .map(child => child.textContent || '')
         .join(' ');
-      const text = `${current.getAttribute('aria-label') || ''} ${current.getAttribute('data-form-field-name') || ''} ${ownLabels} ${current.textContent || ''}`.slice(0, 1200);
+      // 下拉选项和相邻卡片的文字不能作为当前学历的依据。
+      const text = `${current.getAttribute('aria-label') || ''} ${current.getAttribute('data-form-field-name') || ''} ${ownLabels}`;
       const level = this.classifyEducationLevel(text);
       if (level) return level;
     }
@@ -658,7 +473,7 @@ export class FormFiller {
   }
 
   private classifyEducationLevel(value: string): string | null {
-    const text = value.toLowerCase().replace(/\s+/g, ' ');
+    const text = value.toLowerCase().replace(/博士研究生/g, '博士').replace(/\s+/g, ' ');
     const levels = [
       { key: 'phd', pattern: /博士|ph\.?d|doctorate/ },
       { key: 'master', pattern: /硕士|研究生|master|postgraduate|(?:^|[^a-z])graduate(?:[^a-z]|$)/ },
@@ -669,108 +484,43 @@ export class FormFiller {
     return levels.length === 1 ? levels[0].key : null;
   }
 
-  /**
-   * 为重复经历/项目字段按 DOM 行容器分组。同一容器内的公司、职位、日期和描述
-   * 必须映射到同一条资料，不能再依赖公司字段是否恰好被识别为锚点。
-   */
+  // 行容器优先。没有整行容器时按同类字段的出现次序对应，不能假设公司名始终在职位前面。
   private getRepeatedSectionIndexes(fields: DetectedField[]): Map<DetectedField, number> {
     const indexes = new Map<DetectedField, number>();
-    for (const section of ['experience', 'projects'] as const) {
-      const sectionFields = fields.filter(field => this.isSectionField(field, section));
-      if (sectionFields.length === 0) continue;
+    for (const [types, anchor] of [
+      [EDUCATION_FIELD_TYPES, FieldType.SCHOOL],
+      [EXPERIENCE_FIELD_TYPES, FieldType.COMPANY],
+      [PROJECT_FIELD_TYPES, FieldType.PROJECT_NAME],
+    ] as const) {
+      const members = fields.filter(field => types.has(field.fieldType as FieldType));
+      if (!members.length) continue;
+      const anchors = members.filter(field => field.fieldType === anchor);
+      // 单独的最高学历等字段仍按自己的出现次序匹配。
+      if (anchor === FieldType.SCHOOL && anchors.length < 2) continue;
 
-      const identities = new Map(sectionFields.map(field => [field, this.getFieldIdentity(field)]));
-      const blocks = new Map<HTMLElement, DetectedField[]>();
-      for (const field of sectionFields) {
-        const block = this.findRepeatedSectionBlock(field, sectionFields, identities);
-        blocks.set(block, [...(blocks.get(block) || []), field]);
+      const controls = members.map(field => field.element);
+      const identities = new Map(members.map(field => [field.element, field.fieldType]));
+      const blocks = members.map(field => findLogicalFormBlock(field.element, controls, identities));
+      const blockIndexes = new Map<HTMLElement, number>();
+      const anchorBlocks = new Set(blocks.filter((_, index) => members[index].fieldType === anchor));
+      const hasWholeRows = blocks.some((block, index) => members[index].fieldType !== anchor && anchorBlocks.has(block));
+      if (anchors.length > 1 && (anchorBlocks.size < anchors.length || !hasWholeRows)) {
+        const ordinals = new Map<string, number>();
+        for (const field of members) {
+          const ordinal = ordinals.get(field.fieldType) ?? 0;
+          indexes.set(field, ordinal);
+          ordinals.set(field.fieldType, ordinal + 1);
+        }
+        continue;
       }
-
-      Array.from(blocks.keys())
-        .sort((a, b) => {
-          const position = a.compareDocumentPosition(b);
-          return position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
-        })
-        .forEach((block, index) => {
-          for (const field of blocks.get(block) || []) indexes.set(field, index);
-        });
+      members.forEach((field, index) => {
+        const block = blocks[index];
+        if (anchor === FieldType.SCHOOL && !anchorBlocks.has(block)) return;
+        if (!blockIndexes.has(block)) blockIndexes.set(block, blockIndexes.size);
+        indexes.set(field, blockIndexes.get(block)!);
+      });
     }
     return indexes;
-  }
-
-  private getRepeatedSectionIndex(
-    field: DetectedField,
-    section: 'experience' | 'projects',
-    blockIndexes: Map<DetectedField, number>,
-    fallbackIndexes: Partial<Record<FillSection, { index: number; hasAnchor: boolean }>>,
-  ): number | undefined {
-    if (!this.isSectionField(field, section)) return undefined;
-    return blockIndexes.get(field) ?? this.getSectionIndexForField(field, section, fallbackIndexes);
-  }
-
-  private isSectionField(field: DetectedField, section: 'experience' | 'projects'): boolean {
-    const types = section === 'experience' ? EXPERIENCE_FIELD_TYPES : PROJECT_FIELD_TYPES;
-    return types.has(field.fieldType as FieldType);
-  }
-
-  private getFieldIdentity(field: DetectedField): string {
-    const identifiers = FieldMatcher.extractIdentifiers(field.element);
-    return (identifiers.labelText || identifiers.name || identifiers.placeholder || field.fieldType)
-      .replace(/\d+/g, '#')
-      .replace(/\s+/g, '')
-      .toLowerCase();
-  }
-
-  private findRepeatedSectionBlock(
-    field: DetectedField,
-    sectionFields: DetectedField[],
-    identities: Map<DetectedField, string>,
-  ): HTMLElement {
-    let current = field.element.parentElement;
-    let best = field.element.parentElement || document.body;
-    for (let depth = 0; current && current !== document.body && depth < 8; depth += 1, current = current.parentElement) {
-      const members = sectionFields.filter(candidate => current?.contains(candidate.element));
-      const memberCount = members.length;
-      if (memberCount > 14) break;
-      const textLength = (current.textContent || '').replace(/\s+/g, '').length;
-      const memberIdentities = members.map(candidate => identities.get(candidate) || '').filter(Boolean);
-      const identityCounts = new Map<string, number>();
-      for (const identity of memberIdentities) {
-        identityCounts.set(identity, (identityCounts.get(identity) || 0) + 1);
-      }
-      // 一个“起止时间”标签下通常有两个输入框，单个 identity 的重复不代表跨行。
-      // 只有至少两组字段标签同时重复，才说明当前容器包含多条经历行。
-      const duplicatedGroups = Array.from(identityCounts.values()).filter(count => count > 1).length;
-      const crossesRepeatedRows = memberCount >= 4 && duplicatedGroups >= 2;
-      if (crossesRepeatedRows && best !== field.element.parentElement) break;
-      if (memberCount >= 2 && textLength <= 600) best = current;
-      if (current.matches('fieldset, [role="group"], [role="radiogroup"], [class*=row], [class*=entry], [class*=record]') && memberCount >= 2) {
-        best = current;
-      }
-    }
-    return best;
-  }
-
-  /** 当页面无法推断重复行容器时，退回到锚点顺序映射。 */
-  private getSectionIndexForField(
-    field: DetectedField,
-    section: 'experience' | 'projects',
-    sectionIndexes: Partial<Record<FillSection, { index: number; hasAnchor: boolean }>>,
-  ): number | undefined {
-    const fieldType = field.fieldType as FieldType;
-    const types = section === 'experience' ? EXPERIENCE_FIELD_TYPES : PROJECT_FIELD_TYPES;
-    if (!types.has(fieldType)) return undefined;
-
-    const anchor = section === 'experience' ? FieldType.COMPANY : FieldType.PROJECT_NAME;
-    const state = sectionIndexes[section] || { index: 0, hasAnchor: false };
-    // 公司/项目名称一般是块内第一个字段。仅在遇到“下一块”的锚点时才推进，
-    // 保证同一块的职位、日期、描述始终读取同一条资料。
-    if (fieldType === anchor) {
-      if (state.hasAnchor) state.index += 1;
-      state.hasAnchor = true;
-    }
-    sectionIndexes[section] = state;
-    return state.index;
   }
 
   private isExhaustedRepeatedField(

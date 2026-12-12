@@ -438,6 +438,13 @@ export interface DetectedField {
   value?: string;
 }
 
+export interface FillResult {
+  filledCount: number;
+  pendingCount: number;
+  uploadedCount: number;
+  uploadFailures: number;
+}
+
 export interface FillPreviewItem {
   fieldType: string;
   label: string;
