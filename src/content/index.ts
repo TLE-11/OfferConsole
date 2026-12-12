@@ -1,5 +1,6 @@
 import { FormDetector, type UnmatchedField } from './formDetector';
-import { FormFiller, type FillFailure, type FillSection } from './formFiller';
+import { findLogicalFormBlock, getDateRangeSide, getElementSection } from './formSections';
+import { FormFiller, type FillFailure } from './formFiller';
 import { OpenQuestionDetector } from './openQuestionDetector';
 import type { PageScanField, PageScanSection } from './pageScan';
 import { FieldMatcher } from '../utils/fieldMatcher';
@@ -19,7 +20,7 @@ import { getChineseFieldLabel } from '../shared/fieldLabels.ts';
 import { detectProblemFromPage } from '../shared/problemDetector.ts';
 import { buildProfileForResume, resolveResumeSelection } from '../shared/resumes.ts';
 import type {
-  DetectedField,
+  FillResult,
   FocusedFieldWriteResult,
   LearnedFieldValue,
   Message,
@@ -38,8 +39,6 @@ async function sendRuntimeMessage<T = any>(message: Message): Promise<MessageRes
   }
 }
 
-console.log('Content script loaded');
-
 // 初始化
 const formDetector = new FormDetector();
 const formFiller = new FormFiller();
@@ -51,8 +50,6 @@ const visualRegionFillController = createVisualRegionFillController({
   ),
   onFillComplete: () => showFailureReview(formFiller.getLastFailures()),
 });
-let detectedFields: DetectedField[] = [];
-let fillPreviewSnapshot: { fields: DetectedField[]; createdAt: number } | null = null;
 let aiPageFillRunning = false;
 let lastFocusedControl:
   | HTMLInputElement
@@ -60,24 +57,7 @@ let lastFocusedControl:
   | HTMLSelectElement
   | null = null;
 
-const infoOverlayController = createInfoOverlayController({
-  getProfile: async resumeId => {
-    const response = await sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' });
-    return response.success && response.data
-      ? buildProfileForResume(response.data, resumeId)
-      : null;
-  },
-  writeValue: async value => {
-    const response = await sendRuntimeMessage<FocusedFieldWriteResult>({
-      type: 'WRITE_FOCUSED_FIELD_FROM_PAGE',
-      payload: { value },
-    });
-    return response.success && response.data
-      ? response.data
-      : { written: false, reason: response.error || 'VALUE_REJECTED' };
-  },
-  openSettings: () => chrome.runtime.openOptionsPage(),
-});
+let infoOverlayController: ReturnType<typeof createInfoOverlayController>;
 
 async function getLearnedFieldValues(): Promise<Record<string, LearnedFieldValue>> {
   const response = await sendRuntimeMessage<Record<string, LearnedFieldValue>>({
@@ -86,13 +66,6 @@ async function getLearnedFieldValues(): Promise<Record<string, LearnedFieldValue
   });
   return response.success && response.data ? response.data : {};
 }
-
-document.addEventListener('focusin', (event) => {
-  const target = event.target;
-  if (isWritableControl(target)) {
-    lastFocusedControl = target;
-  }
-}, true);
 
 function isWritableControl(
   target: EventTarget | null
@@ -151,33 +124,20 @@ async function applyValueToFocusedControl(value: string): Promise<FocusedFieldWr
     : { written: false, reason: 'VALUE_REJECTED' };
 }
 
-// 页面加载完成后检测表单
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initializeDetection);
-} else {
-  initializeDetection();
-}
-
 function initializeDetection() {
   // 延迟检测，等待动态内容加载
   setTimeout(() => {
-    detectedFields = formDetector.detectFields();
+    formDetector.detectFields();
     injectAIButtons();
   }, 1000);
 
   // 开始监听 DOM 变化
   formDetector.startObserving((fields) => {
-    detectedFields = fields;
     if (fields.length > 0) {
       console.log(`Re-detected ${fields.length} fields`);
       injectAIButtons();
     }
   });
-}
-
-// 处理填充按钮点击
-async function handleFillButtonClick(reusePreview = false, resumeId?: string | null) {
-  await fillSection('all', { reusePreview, resumeId });
 }
 
 async function handleAIPageFill(resumeId?: string | null) {
@@ -212,32 +172,17 @@ async function handleAIPageFill(resumeId?: string | null) {
     }
     const fillProfile = buildProfileForResume(response.data, resumeId);
 
-    await formFiller.prepareDynamicSections(fillProfile, 'all');
-    formFiller.beginFillSession();
-    detectedFields = formDetector.detectFields();
-    const initiallyEmptyFields = collectPageScanFields();
-    const learnedValues = await getLearnedFieldValues();
-
-    // AI 只处理本地规则无法确定的字段。姓名、邮箱、学历、经历等已识别
-    // 字段先直接填写，避免把整份资料反复发送给模型。
+    await formFiller.prepareDynamicSections(fillProfile);
     status.update('正在用本地资料快速填写已识别字段...');
-    const locallyMatchedFields = detectedFields.filter(field => (
-      isLikelyApplicationControl(field.element)
-    ));
-    await formFiller.fillForm(locallyMatchedFields, fillProfile, learnedValues);
-    let scannedFields = collectPageScanFields();
-    filledCount = Math.max(0, initiallyEmptyFields.length - scannedFields.length);
-
-    const learnedFillItems = scannedFields.flatMap(field => {
-      const learned = learnedValues[formFiller.getFieldSignature(field.element)];
-      const value = formFiller.getLearnedValue(learned, fillProfile)
-        || findCustomInformationValue(fillProfile.customInformation, field.label);
-      return value ? [{ element: field.element, value }] : [];
-    });
-    if (learnedFillItems.length > 0) {
-      filledCount += await formFiller.fillElementValues(learnedFillItems, () => !cancelled);
-      scannedFields = collectPageScanFields();
+    const unmatched = await fillLocalFields(fillProfile);
+    filledCount = formFiller.getFilledCount();
+    // 紧急联系人等只接受用户明确补录的答案，不让模型从候选人资料里猜。
+    for (const item of unmatched) {
+      if (isThirdParty(item.identifiers) && !getControlValue(item.element)) {
+        formFiller.markUnresolvedField(item.element, getUnmatchedFieldLabel(item));
+      }
     }
+    const scannedFields = collectPageScanFields();
     const selectedResume = resolveResumeSelection(response.data, resumeId);
     const fileInputs = formDetector.findFileInputs();
     if (selectedResume) {
@@ -260,7 +205,6 @@ async function handleAIPageFill(resumeId?: string | null) {
     const aiFieldCount = scannedFields.length;
     status.update(`AI 将逐项补填 ${aiFieldCount} 个剩余字段，已完成 ${filledCount} 项...`);
     filledCount += await fillPageScanProgressively(
-      'other',
       scannedFields,
       requestId,
       resumeId,
@@ -308,121 +252,81 @@ async function handleAIPageFill(resumeId?: string | null) {
   }
 }
 
-async function fillSection(
-  section: FillSection,
-  options: { reusePreview?: boolean; resumeId?: string | null } = {},
-) {
-  try {
-    // 获取用户资料
-    const response = await sendRuntimeMessage<UserProfile>({
-      type: 'GET_USER_PROFILE'
-    });
+function isThirdParty(identifiers: ReturnType<typeof FieldMatcher.extractIdentifiers>): boolean {
+  const { name, id, placeholder, labelText, contextText } = identifiers;
+  return FieldMatcher.isThirdPartyContact(name, id, placeholder, labelText, contextText);
+}
 
-    if (!response.success || !response.data) {
-      alert('请先在插件选项页面中设置个人信息！');
-      return;
+function scanLocalFields(profile: UserProfile, learned: Record<string, LearnedFieldValue>) {
+  const fields = formDetector.detectFields().filter(field => isLikelyApplicationControl(field.element));
+  const unmatched = formDetector.getUnmatchedFields().filter(({ element }) =>
+    !getControlValue(element) && isLikelyApplicationControl(element));
+  const extras = unmatched.flatMap(item => {
+    const { element, identifiers } = item;
+    const label = getUnmatchedFieldLabel(item);
+    const entry = learned[formFiller.getFieldSignature(element)];
+    // 旧版可能把紧急电话记成 personal.phone。第三方字段只复用明确保存的补填答案。
+    const thirdParty = isThirdParty(identifiers);
+    const saved = thirdParty && entry?.profilePath?.startsWith('personal.')
+      ? '' : formFiller.getLearnedValue(entry, profile);
+    const canReuseLabel = !thirdParty || FieldMatcher.isThirdPartyContact('', '', '', label, '');
+    const value = saved || (canReuseLabel ? findCustomInformationValue(profile.customInformation, label) : '');
+    return value ? [{ element, label, value }] : [];
+  });
+  return { fields, unmatched, extras };
+}
+
+async function fillLocalFields(profile: UserProfile) {
+  const learned = await getLearnedFieldValues();
+  formFiller.beginFillSession();
+  let scan = scanLocalFields(profile, learned);
+  const initial = new Set([
+    ...scan.fields.map(field => field.element),
+    ...scan.unmatched.map(field => field.element),
+  ]);
+  await formFiller.fillForm(scan.fields, profile, learned);
+  await formFiller.fillElementValues(scan.extras.filter(item => !getControlValue(item.element)));
+
+  // 联动表单会在 change 后替换后续控件。只补扫一次，保留原行号和同一次撤销记录。
+  if (initial.size) {
+    await new Promise(resolve => setTimeout(resolve, 80));
+    scan = scanLocalFields(profile, learned);
+    if (scan.fields.some(field => !initial.has(field.element))) {
+      await formFiller.fillForm(scan.fields, profile, learned, initial);
     }
-    const fillProfile = buildProfileForResume(response.data, options.resumeId);
+    await formFiller.fillElementValues(scan.extras.filter(item => !initial.has(item.element)));
+  }
+  return scan.unmatched;
+}
 
-    // 预览刚刚完成且页面结构没有变化时，直接复用预览字段，避免再次扫描整页。
-    const dynamicSectionsChanged = await formFiller.prepareDynamicSections(fillProfile, section);
-    const reusablePreview = options.reusePreview
-      && !dynamicSectionsChanged
-      && fillPreviewSnapshot
-      && Date.now() - fillPreviewSnapshot.createdAt < 30_000
-      && fillPreviewSnapshot.fields.every(field => field.element.isConnected);
-    detectedFields = reusablePreview
-      ? fillPreviewSnapshot!.fields
-      : formDetector.detectFields();
-    fillPreviewSnapshot = null;
-
-    // 网站字段学习结果不依赖本次识别是否成功：即使规则和 AI 都不认识该字段，
-    // 只要它与用户上次纠正的控件签名一致，就直接优先尝试填写。
-    formFiller.beginFillSession();
-    const learnedValues = await getLearnedFieldValues();
-    const learnedUnmatchedItems = formDetector.getUnmatchedFields()
-      .filter(({ element }) => section === 'all' || getElementSection(element) === section)
-      .filter(({ element }) => !getControlValue(element) && isLikelyApplicationControl(element))
-      .flatMap((unmatched) => {
-        const { element } = unmatched;
-        const learned = learnedValues[formFiller.getFieldSignature(element)];
-        const value = formFiller.getLearnedValue(learned, fillProfile)
-          || findCustomInformationValue(
-            fillProfile.customInformation,
-            getUnmatchedFieldLabel(unmatched),
-          );
-        return value ? [{ element, value }] : [];
-      });
-    const learnedUnmatchedCount = await formFiller.fillElementValues(learnedUnmatchedItems);
-
-    // 保留已填写字段以计算重复经历块的 DOM 顺序；FormFiller 会跳过其写入。
-    const fieldsToFill = filterFieldsBySection(detectedFields, section)
-      .filter(field => isLikelyApplicationControl(field.element));
-    const selectedResume = resolveResumeSelection(response.data, options.resumeId);
-    const fileInputs = formDetector.findFileInputs();
-
-    if (
-      fieldsToFill.length === 0
-      && learnedUnmatchedCount === 0
-      && formFiller.getLastFailures().length === 0
-      && !(selectedResume && fileInputs.length > 0)
-    ) {
-      alert('未检测到可填充的表单字段');
-      return;
-    }
-
-    // 填充表单
-    await formFiller.fillForm(fieldsToFill, fillProfile, learnedValues);
-
-    // 处理简历文件上传
-    if (fileInputs.length > 0 && selectedResume) {
-      for (const fileInput of fileInputs) {
-        try {
-          await formFiller.uploadResume(
-            fileInput,
-            selectedResume.fileData,
-            selectedResume.fileName
-          );
-        } catch (error) {
-          console.error('Failed to upload resume to input:', error);
-        }
+async function fillSection(resumeId?: string | null): Promise<FillResult> {
+  const response = await sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' });
+  if (!response.success || !response.data) throw new Error(response.error || '请先保存个人资料');
+  const profile = buildProfileForResume(response.data, resumeId);
+  await formFiller.prepareDynamicSections(profile);
+  const unmatched = await fillLocalFields(profile);
+  const selected = resolveResumeSelection(response.data, resumeId);
+  let uploadedCount = 0;
+  let uploadFailures = 0;
+  if (selected) {
+    for (const input of formDetector.findFileInputs()) {
+      try {
+        await formFiller.uploadResume(input, selected.fileData, selected.fileName);
+        uploadedCount++;
+      } catch {
+        uploadFailures++;
       }
     }
-
-    // 显示成功消息
-    showSuccessMessage();
-    for (const candidate of collectUnresolvedReviewCandidates(
-      formDetector.getUnmatchedFields().map(unmatched => ({
-        element: unmatched.element,
-        preferredLabel: getUnmatchedFieldLabel(unmatched),
-      })),
-    )) {
-      formFiller.markUnresolvedField(candidate.element, candidate.label);
-    }
-    showFailureReview(formFiller.getLastFailures());
-
-  } catch (error) {
-    console.error('Fill form error:', error);
-    alert('填充表单时出错，请查看控制台了解详情');
   }
-}
 
-function filterFieldsBySection(fields: DetectedField[], section: FillSection): DetectedField[] {
-  if (section === 'all') return fields;
-
-  return fields.filter(field => getElementSection(field.element) === section);
-}
-
-function getElementSection(element: Element): FillSection | null {
-  const module = element.closest<HTMLElement>('[class*=applyFormModuleWrapper], section, fieldset, [role="group"]');
-  const text = (module?.textContent || '').replace(/\s+/g, ' ').toLowerCase();
-
-  if (/基本信息|personal information|contact information/.test(text)) return 'personal';
-  if (/教育经历|教育背景|education/.test(text)) return 'education';
-  if (/实习经历|工作经历|work experience|employment/.test(text)) return 'experience';
-  if (/项目经历|project experience|projects/.test(text)) return 'projects';
-
-  return null;
+  for (const candidate of collectUnresolvedReviewCandidates(
+    unmatched.map(item => ({ element: item.element, preferredLabel: getUnmatchedFieldLabel(item) })),
+  )) {
+    formFiller.markUnresolvedField(candidate.element, candidate.label);
+  }
+  const failures = formFiller.getLastFailures();
+  showFailureReview(failures);
+  return { filledCount: formFiller.getFilledCount(), pendingCount: failures.length, uploadedCount, uploadFailures };
 }
 
 function startAIRegionSelection() {
@@ -459,7 +363,7 @@ function collectPageScanFields(): ScannedPageField[] {
     if ('readOnly' in element && element.readOnly && !isSelectLikeControl(element)) {
       return false;
     }
-    return !getControlValue(element) && isLikelyApplicationControl(element);
+    return isLikelyApplicationControl(element);
   });
   const blockIds = new WeakMap<HTMLElement, string>();
   const blockRows = new Map<PageScanSection, Map<HTMLElement, number>>();
@@ -473,6 +377,7 @@ function collectPageScanFields(): ScannedPageField[] {
   }));
   let nextBlockId = 1;
 
+  // 先给完整表单编号。若先过滤已填项，第二段经历会被重新编号为第一段。
   return elements.map((element, index) => {
     const container = element.closest<HTMLElement>(
       '[data-form-field-id], [data-form-field-name], [data-form-field-i18n-name]',
@@ -494,7 +399,7 @@ function collectPageScanFields(): ScannedPageField[] {
       identifiers.placeholder ||
       ''
     ).trim();
-    const section = toPageScanSection(getElementSection(element));
+    const section: PageScanSection = getElementSection(element) || 'other';
     const block = findLogicalFormBlock(element, elements, fieldIdentities);
     let blockId = blockIds.get(block);
     if (!blockId) {
@@ -504,12 +409,7 @@ function collectPageScanFields(): ScannedPageField[] {
     const rows = blockRows.get(section) || new Map<HTMLElement, number>();
     if (!blockRows.has(section)) blockRows.set(section, rows);
     if (!rows.has(block)) rows.set(block, rows.size);
-    const dateInputs = isDateRangeControl(name, label) && container
-      ? Array.from(container.querySelectorAll('input:not([type="hidden"]), textarea, select'))
-        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
-      : [];
-    const datePosition = dateInputs.indexOf(element);
-    const isDateRange = dateInputs.length > 0;
+    const side = getDateRangeSide(element);
     const context = `${getPageSectionName(section)}；${(container?.textContent || element.parentElement?.textContent || '')
       .replace(/\s+/g, ' ')
       .trim()
@@ -522,8 +422,8 @@ function collectPageScanFields(): ScannedPageField[] {
       section,
       name,
       label,
-      type: isDateRange
-        ? (datePosition === 1 ? 'date-end' : 'date-start')
+      type: side
+        ? 'date-' + side
         : isChoiceControl(element)
           ? element.type
           : (element.getAttribute('role') === 'combobox' ? 'combobox' : element.tagName.toLowerCase()),
@@ -532,13 +432,16 @@ function collectPageScanFields(): ScannedPageField[] {
       blockId,
       blockContext: `${getPageSectionName(section)}；${(block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500)}`,
     };
-  });
+  }).filter(field => !getControlValue(field.element) && !isThirdParty(FieldMatcher.extractIdentifiers(field.element)));
 }
 
 function isLikelyApplicationControl(
   element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ): boolean {
   const identifiers = FieldMatcher.extractIdentifiers(element);
+  if (FieldMatcher.isVerificationCode(
+    identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.autocomplete,
+  )) return false;
   const semanticText = `${identifiers.name} ${identifiers.labelText} ${identifiers.placeholder} ${identifiers.contextText}`
     .replace(/\s+/g, ' ')
     .toLowerCase();
@@ -650,35 +553,6 @@ function getMeaningfulReviewLabel(
   return '';
 }
 
-function findLogicalFormBlock(
-  element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-  allElements: Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
-  fieldIdentities: Map<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, string>,
-): HTMLElement {
-  let current: HTMLElement | null = element.parentElement;
-  let best = element.parentElement || document.body;
-  for (let depth = 0; current && current !== document.body && depth < 8; depth++, current = current.parentElement) {
-    const members = allElements.filter(candidate => current?.contains(candidate));
-    const memberCount = members.length;
-    if (memberCount > 14) break;
-    const textLength = (current.textContent || '').replace(/\s+/g, '').length;
-    const identities = members.map(candidate => fieldIdentities.get(candidate) || '').filter(Boolean);
-    const identityCounts = new Map<string, number>();
-    for (const identity of identities) {
-      identityCounts.set(identity, (identityCounts.get(identity) || 0) + 1);
-    }
-    // 同一“起止时间”标签下的两个日期输入是一个字段组，不能误认为两条经历行。
-    const duplicatedGroups = Array.from(identityCounts.values()).filter(count => count > 1).length;
-    const crossesRepeatedRows = memberCount >= 4 && duplicatedGroups >= 2;
-    if (crossesRepeatedRows && best !== element.parentElement) break;
-    if (memberCount >= 2 && textLength <= 600) best = current;
-    if (current.matches('fieldset, [role="group"], [role="radiogroup"], [class*=row], [class*=entry], [class*=record]') && memberCount >= 2) {
-      best = current;
-    }
-  }
-  return best;
-}
-
 function isSelectLikeControl(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): boolean {
   return element.getAttribute('role') === 'combobox'
     || Boolean(element.closest(
@@ -688,14 +562,6 @@ function isSelectLikeControl(element: HTMLInputElement | HTMLTextAreaElement | H
 
 function getControlValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): string {
   return getLogicalControlValue(element);
-}
-
-function isDateRangeControl(name: string, label: string): boolean {
-  return name === 'start_end_time' || label === '起止时间';
-}
-
-function toPageScanSection(section: FillSection | null): PageScanSection {
-  return section && section !== 'all' ? section : 'other';
 }
 
 function getPageSectionName(section: PageScanSection): string {
@@ -709,7 +575,6 @@ function getPageSectionName(section: PageScanSection): string {
 }
 
 async function fillPageScanProgressively(
-  section: PageScanSection,
   fields: ScannedPageField[],
   requestId: string,
   resumeId: string | null | undefined,
@@ -732,7 +597,7 @@ async function fillPageScanProgressively(
         payload: {
           requestId,
           resumeId,
-          section,
+          section: field.section,
           domain: window.location.hostname,
           fields: [{
             index: field.index,
@@ -846,15 +711,8 @@ function getKnownOptions(
 }
 
 function getDateRangeFillPriority(element: Element): number {
-  const container = element.closest<HTMLElement>(
-    '[data-form-field-id="start_end_time"], [data-form-field-name="start_end_time"], [data-form-field-i18n-name="起止时间"]'
-  );
-  if (!container) return 2;
-
-  const inputs = Array.from(
-    container.querySelectorAll('input:not([type="hidden"]), textarea, select')
-  ).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-  return inputs.indexOf(element) === 1 ? 0 : 1;
+  const side = getDateRangeSide(element);
+  return side === 'end' ? 0 : side === 'start' ? 1 : 2;
 }
 
 // 注入 AI 生成按钮到开放性问题旁
@@ -1123,47 +981,9 @@ function showFailureReview(failures: FillFailure[]): void {
   document.documentElement.append(host);
 }
 
-// 显示成功消息
-function showSuccessMessage() {
-  const message = document.createElement('div');
-  message.style.cssText = `
-    position: fixed;
-    top: 20px;
-    right: 20px;
-    z-index: 1000000;
-    background: #10b981;
-    color: white;
-    padding: 16px 24px;
-    border-radius: 12px;
-    box-shadow: 0 4px 20px rgba(0,0,0,0.15);
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    font-size: 14px;
-    font-weight: 500;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    animation: slideIn 0.3s ease;
-  `;
-
-  message.innerHTML = `
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <polyline points="20 6 9 17 4 12"></polyline>
-    </svg>
-    <span>表单填充成功！</span>
-  `;
-
-  document.body.appendChild(message);
-
-  setTimeout(() => {
-    message.style.animation = 'slideOut 0.3s ease';
-    setTimeout(() => {
-      document.body.removeChild(message);
-    }, 300);
-  }, 3000);
-}
-
 // 监听来自 popup 的消息
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+type ContentListener = Parameters<typeof chrome.runtime.onMessage.addListener>[0];
+const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   if (message.type === 'PING_CONTENT') {
     sendResponse({ success: true, data: { ready: true } });
     return true;
@@ -1204,7 +1024,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'DETECT_FIELDS') {
-    detectedFields = formDetector.detectFields();
+    const detectedFields = formDetector.detectFields();
     sendResponse({
       success: true,
       data: {
@@ -1219,11 +1039,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'FILL_FORM') {
-    handleFillButtonClick(
-      Boolean(message.payload?.reusePreview),
-      message.payload?.resumeId,
-    ).then(() => {
-      sendResponse({ success: true });
+    fillSection(message.payload?.resumeId).then(data => {
+      sendResponse({ success: true, data });
     }).catch((error) => {
       sendResponse({ success: false, error: error.message });
     });
@@ -1239,17 +1056,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const previewProfile = buildProfileForResume(response.data, message.payload?.resumeId);
       // 预览必须与正式填写使用相同的页面结构；否则默认只渲染一行经历的站点
       // 会让用户误以为后续经历已丢失。
-      await formFiller.prepareDynamicSections(previewProfile, 'all');
-      detectedFields = formDetector.detectFields();
-      fillPreviewSnapshot = {
-        fields: [...detectedFields],
-        createdAt: Date.now(),
-      };
+      await formFiller.prepareDynamicSections(previewProfile);
+      const learned = await getLearnedFieldValues();
+      const { fields, extras } = scanLocalFields(previewProfile, learned);
+      const items = formFiller.buildFillPreview(fields, previewProfile, learned);
+      items.push(...extras.map(({ label, value }) => ({ fieldType: 'learned', label, value })));
       sendResponse({
         success: true,
         data: {
-          items: formFiller.buildFillPreview(detectedFields, previewProfile),
-          detectedCount: detectedFields.length,
+          items,
+          detectedCount: fields.length + extras.length,
+          hasResumeInput: Boolean(resolveResumeSelection(response.data, message.payload?.resumeId)
+            && formDetector.findFileInputs().length),
         },
       });
     }).catch(error => {
@@ -1290,11 +1108,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     return true;
   }
-});
+};
 
-// 添加 CSS 动画
-const style = document.createElement('style');
-style.textContent = `
+// 断线恢复可能再次注入脚本。复用仍存活的监听器，避免一次预览触发两次“添加”。
+function installContentScript() {
+  const frame = globalThis as typeof globalThis & { __offerConsoleListener?: ContentListener };
+  if (frame.__offerConsoleListener && chrome.runtime.onMessage.hasListener(frame.__offerConsoleListener)) return;
+
+  infoOverlayController = createInfoOverlayController({
+    getProfile: async resumeId => {
+      const response = await sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' });
+      return response.success && response.data
+        ? buildProfileForResume(response.data, resumeId)
+        : null;
+    },
+    writeValue: async value => {
+      const response = await sendRuntimeMessage<FocusedFieldWriteResult>({
+        type: 'WRITE_FOCUSED_FIELD_FROM_PAGE',
+        payload: { value },
+      });
+      return response.success && response.data
+        ? response.data
+        : { written: false, reason: response.error || 'VALUE_REJECTED' };
+    },
+    openSettings: () => chrome.runtime.openOptionsPage(),
+  });
+  document.addEventListener('focusin', (event) => {
+    const target = event.target;
+    if (isWritableControl(target)) {
+      lastFocusedControl = target;
+    }
+  }, true);
+  // 页面加载完成后检测表单
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializeDetection);
+  } else {
+    initializeDetection();
+  }
+
+  chrome.runtime.onMessage.addListener(onContentMessage);
+  frame.__offerConsoleListener = onContentMessage;
+  const style = document.createElement('style');
+  style.textContent = `
   @keyframes slideIn {
     from {
       transform: translateX(400px);
@@ -1317,4 +1172,7 @@ style.textContent = `
     }
   }
 `;
-document.head.appendChild(style);
+  document.head.appendChild(style);
+}
+
+installContentScript();
