@@ -1,4 +1,5 @@
-import type { DetectedField } from '../shared/types';
+import type { DetectedField, ResumeInfo } from '../shared/types';
+import { inspectResumeInputs } from './resumeUpload';
 import { getDateRangeSide, getElementSection } from './formSections';
 import { FieldType } from '../shared/types';
 import { FieldMatcher } from '../utils/fieldMatcher';
@@ -23,6 +24,26 @@ export class FormDetector {
   private searchRoots: ParentNode[] = [document];
   private discoveredRoots = new WeakSet<Node>();
   private redetectTimer: number | null = null;
+  private revision = 0;
+  private changeListener?: () => void;
+
+  get controlRevision(): number {
+    return this.revision;
+  }
+
+  // 复用页面已有的观察器。控件可能在填写前一项的过程中就已重建。
+  waitForControlChange(since: number, timeoutMs: number): Promise<void> {
+    if (this.revision !== since) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        window.clearTimeout(timer);
+        this.changeListener = undefined;
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      this.changeListener = finish;
+    });
+  }
 
   private getSearchRoots(): ParentNode[] {
     this.discoverShadowRoots(document);
@@ -177,6 +198,8 @@ export class FormDetector {
           this.redetectTimer = null;
           const fields = this.detectFields();
           this.observeShadowRoots();
+          this.revision++;
+          this.changeListener?.();
           callback(fields);
         }, 80);
       }
@@ -196,6 +219,7 @@ export class FormDetector {
   stopObserving(): void {
     if (this.observer) {
       this.observer.disconnect();
+      this.changeListener?.();
       this.observer = null;
       this.observedRoots = new WeakSet<Node>();
       if (this.redetectTimer !== null) window.clearTimeout(this.redetectTimer);
@@ -220,19 +244,12 @@ export class FormDetector {
   }
 
   // 查找文件上传控件
-  findFileInputs(): HTMLInputElement[] {
+  getResumeTarget(resume: ResumeInfo | null | undefined) {
+    if (!resume) return { count: 0, input: undefined };
     const fileInputs = this.getSearchRoots().flatMap(root => Array.from(
       root.querySelectorAll<HTMLInputElement>('input[type="file"]')
     ));
-
-    return Array.from(fileInputs).filter((input) => {
-      // 检查是否与简历相关
-      const identifiers = FieldMatcher.extractIdentifiers(input);
-      const searchText =
-        `${identifiers.name} ${identifiers.id} ${identifiers.placeholder} ${identifiers.labelText}`.toLowerCase();
-
-      return /简历|resume|cv|附件|attach/i.test(searchText);
-    });
+    return inspectResumeInputs(fileInputs, resume);
   }
 
   private observeShadowRoots(): void {

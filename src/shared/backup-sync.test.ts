@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BACKUP_SIZE_ERROR,
   createBackupDocument,
   createBackupSummary,
   MAX_BACKUP_BYTES,
@@ -243,8 +244,37 @@ test('拒绝非布尔值视觉开关', () => {
   if (!result.success) assert.equal(result.error.code, 'INVALID_LLM_CONFIG');
 });
 
-test('拒绝超过 20 MiB 的输入', () => {
-  const result = parseAndValidateBackup('x'.repeat(MAX_BACKUP_BYTES + 1));
+test('三份 4 MiB 简历和兼容旧版的默认简历可完整往返', async () => {
+  const resumes = ['产品', '设计', '技术'].map((category, index) => ({
+    ...completeData.userProfile!.resume!,
+    id: `resume-${index}`,
+    category,
+    fileName: `${category}.pdf`,
+    fileData: 'data:application/pdf;base64,' + Buffer.alloc(4 * 1024 * 1024, index).toString('base64'),
+  }));
+  const profile = { ...completeData.userProfile!, resume: resumes[0], resumes };
+  const json = serializeBackup(createBackupDocument({ ...completeData, userProfile: profile }, '1.0.0'));
+  assert.ok(Buffer.byteLength(json) > 20 * 1024 * 1024);
+  const parsed = parseAndValidateBackup(json);
+  assert.ok(parsed.success);
+  const mock = installChromeStorageMock({});
+  try {
+    await StorageService.replaceBusinessData(parsed.document.data);
+    const restored = await StorageService.getUserProfile();
+    assert.deepEqual(restored?.resumes, resumes);
+    assert.deepEqual(restored?.resume, resumes[0]);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('导入和导出都按 UTF-8 字节数拒绝超限备份', () => {
+  const document = createBackupDocument({
+    ...completeData,
+    settings: { text: '字'.repeat(Math.ceil(MAX_BACKUP_BYTES / 3)) },
+  }, '1.0.0');
+  assert.throws(() => serializeBackup(document), { message: BACKUP_SIZE_ERROR });
+  const result = parseAndValidateBackup(JSON.stringify(document));
   assert.equal(result.success, false);
   if (!result.success) assert.equal(result.error.code, 'FILE_TOO_LARGE');
 });
@@ -603,18 +633,22 @@ test('手动同步不要求启用保存后的自动同步', async () => {
     syncMetadata: { status: 'idle' },
   });
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ method?: string; url: string }> = [];
+  const requests: Array<{ method?: string; url: string; body?: string }> = [];
   globalThis.fetch = async (input, init) => {
-    requests.push({ method: init?.method, url: String(input) });
+    requests.push({ method: init?.method, url: String(input), body: String(init?.body ?? '') });
     if (init?.method === 'GET') return new Response('', { status: 404 });
     return new Response(null, { status: 204, headers: { ETag: '"v1"' } });
   };
   try {
     assert.equal(await performSync('manual'), 'synced');
-    assert.ok(requests.some(request =>
+    const upload = requests.find(request =>
       request.method === 'PUT'
       && request.url === 'https://dav.example.com/backups/job-application-helper/job-application-helper.json'
-    ));
+    );
+    assert.ok(upload?.body);
+    assert.equal(JSON.parse(upload.body).data.llmConfig, null);
+    assert.ok(requests.every(request => !request.body?.includes('sk-secret')));
+    assert.deepEqual(mock.values.llmConfig, completeData.llmConfig);
     const metadata = mock.values.syncMetadata as {
       status: string;
       etag?: string;
@@ -655,6 +689,7 @@ test('冲突后选择使用本地不要求启用保存后的自动同步', async
     },
   });
   const originalFetch = globalThis.fetch;
+  let uploadedJson = '';
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'GET') {
       return new Response(validJson(), {
@@ -662,10 +697,13 @@ test('冲突后选择使用本地不要求启用保存后的自动同步', async
         headers: { ETag: '"v1"' },
       });
     }
+    if (String(_input).endsWith('.json')) uploadedJson = String(init?.body);
     return new Response(null, { status: 204, headers: { ETag: '"v2"' } });
   };
   try {
     assert.equal(await resolveConflict('local'), 'synced');
+    assert.equal(JSON.parse(uploadedJson).data.llmConfig, null);
+    assert.ok(!uploadedJson.includes('sk-secret'));
     const metadata = mock.values.syncMetadata as {
       status: string;
       conflict?: unknown;
@@ -684,6 +722,7 @@ test('仅远端变化时下载并替换本地业务数据', async () => {
   const baseHash = await sha256BusinessData(completeData);
   const remoteData: BackupData = {
     ...completeData,
+    llmConfig: null,
     settings: { locale: 'en-US', source: 'remote' },
     applicationRecords: [
       {
@@ -723,6 +762,8 @@ test('仅远端变化时下载并替换本地业务数据', async () => {
   };
   try {
     assert.equal(await performSync('test-remote-only'), 'synced');
+    assert.deepEqual(mock.values.llmConfig, completeData.llmConfig);
+    assert.equal(requests.some(request => request.method === 'PUT' && request.url.endsWith('.json')), false);
     assert.deepEqual(mock.values.settings, remoteData.settings);
     assert.deepEqual(mock.values.applicationRecords, remoteData.applicationRecords);
     const metadata = mock.values.syncMetadata as {
@@ -844,9 +885,12 @@ test('旧备份缺少 WebDAV 字段时保留本地凭据', async () => {
   }
 });
 
-test('同步下载不会覆盖本地 WebDAV 凭据', async () => {
-  const baseHash = await sha256BusinessData(completeData);
-  const remoteData: BackupData = { ...completeData, settings: { locale: 'en-US' } };
+test('冲突后使用含凭据的旧远端备份时，保留本机配置并按 ETag 移除远端凭据', async () => {
+  const remoteData: BackupData = {
+    ...completeData,
+    llmConfig: { ...completeData.llmConfig!, apiKey: 'remote-key', baseUrl: 'https://remote.invalid' },
+    settings: { locale: 'en-US' },
+  };
   const remoteJson = serializeBackup(createBackupDocument(
     remoteData,
     '1.0.0',
@@ -859,18 +903,66 @@ test('同步下载不会覆盖本地 WebDAV 凭据', async () => {
     settings: completeData.settings,
     applicationRecords: completeData.applicationRecords,
     webdavConfig,
-    syncMetadata: { status: 'synced', lastSyncedHash: baseHash, etag: '"v1"' },
+    syncMetadata: { status: 'conflict', etag: '"v1"' },
   });
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(remoteJson, {
-    status: 200,
-    headers: { ETag: '"v2"' },
-  });
+  let upload: RequestInit | undefined;
+  let conflict = true;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'GET') return new Response(remoteJson, { headers: { ETag: '"v2"' } });
+    if (String(url).endsWith('.json')) upload = init;
+    if (conflict) return new Response(null, { status: 412 });
+    return new Response(null, { status: 204, headers: { ETag: '"v3"' } });
+  };
   try {
-    assert.equal(await performSync('test-webdav-not-overwritten'), 'synced');
+    assert.equal(await resolveConflict('remote'), 'conflict');
+    assert.deepEqual(mock.values.settings, completeData.settings);
+    assert.deepEqual(mock.values.llmConfig, completeData.llmConfig);
+    assert.deepEqual(mock.values.webdavConfig, webdavConfig);
+    conflict = false;
+    assert.equal(await resolveConflict('remote'), 'synced');
     assert.deepEqual(mock.values.settings, remoteData.settings);
     assert.deepEqual(mock.values.applicationRecords, remoteData.applicationRecords);
     assert.deepEqual(mock.values.webdavConfig, webdavConfig);
+    assert.deepEqual(mock.values.llmConfig, completeData.llmConfig);
+    assert.equal(new Headers(upload?.headers).get('If-Match'), '"v2"');
+    assert.doesNotMatch(String(upload?.body), /sk-secret|remote-key|remote-password|remote\.invalid/);
+    assert.equal(JSON.parse(String(upload?.body)).data.llmConfig, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.restore();
+  }
+});
+
+test('旧同步基线允许下载单边变化，清除远端密钥后本机换密钥不会再次上传 JSON', async () => {
+  // 0.1.6 对下列本地数据计算的摘要，包含旧模型配置。
+  const oldHash = '45e5ba4209646e2ecf50b265d7507391abcd90559d1407ded997a23a0b8d35df';
+  const data = { userProfile: null, llmConfig: completeData.llmConfig, settings: completeData.settings };
+  const mock = installChromeStorageMock({
+    ...data, webdavConfig,
+    syncMetadata: { status: 'synced', lastSyncedHash: oldHash, etag: '"v1"' },
+  });
+  const originalFetch = globalThis.fetch;
+  let remoteJson = serializeBackup(createBackupDocument({ ...data, settings: { locale: 'en-US' } }, '0.1.6'));
+  let uploads = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'GET') return new Response(remoteJson, { headers: { ETag: '"v2"' } });
+    if (String(url).endsWith('.json')) {
+      remoteJson = String(init?.body);
+      uploads++;
+    }
+    return new Response(null, { status: 204, headers: { ETag: '"v3"' } });
+  };
+  try {
+    assert.equal(await performSync('manual'), 'synced');
+    assert.deepEqual(mock.values.settings, { locale: 'en-US' });
+    assert.deepEqual(mock.values.llmConfig, data.llmConfig);
+    assert.equal(uploads, 1);
+    assert.doesNotMatch(remoteJson, /sk-secret/);
+    mock.values.llmConfig = { ...data.llmConfig, apiKey: 'new-key' };
+    assert.equal(await performSync('manual'), 'synced');
+    assert.equal(uploads, 1);
+    assert.doesNotMatch(remoteJson, /new-key/);
   } finally {
     globalThis.fetch = originalFetch;
     mock.restore();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { MessageService } from '../shared/message';
+import { BACKUP_SIZE_ERROR, MAX_BACKUP_BYTES } from '../shared/backup.ts';
 import type {
   BackupSummary,
   SyncMetadata,
@@ -35,7 +36,7 @@ function Summary({ summary }: { summary: BackupSummary }) {
       <div><dt>个人信息</dt><dd>{summary.hasUserProfile ? '包含' : '不包含'}</dd></div>
       <div><dt>简历原文件</dt><dd>{summary.hasResumeFile ? '包含' : '不包含'}</dd></div>
       <div><dt>AI 配置 / API Key</dt><dd>{summary.hasLLMConfig ? (summary.hasApiKey ? '包含（含 Key）' : '包含') : '不包含'}</dd></div>
-      <div><dt>WebDAV 同步设置</dt><dd>{summary.hasWebDAVConfig ? '包含（含密码，导入后覆盖）' : '不包含'}</dd></div>
+      <div><dt>WebDAV 同步设置</dt><dd>{summary.hasWebDAVConfig ? '包含（含密码）' : '不包含'}</dd></div>
     </dl>
   );
 }
@@ -99,8 +100,8 @@ export function DataSyncSettings({ onDataChanged }: Props) {
     setImportJson('');
     setNotice(null);
     if (!file) return;
-    if (file.size > 20 * 1024 * 1024) {
-      setNotice({ type: 'error', text: '备份文件超过 20 MiB 上限' });
+    if (file.size > MAX_BACKUP_BYTES) {
+      setNotice({ type: 'error', text: BACKUP_SIZE_ERROR });
       return;
     }
     const json = await file.text();
@@ -187,7 +188,7 @@ export function DataSyncSettings({ onDataChanged }: Props) {
       type: response.data?.status === 'synced' ? 'success' : 'error',
       text: response.data?.status === 'synced'
         ? '冲突已解决'
-        : '冲突仍未解决，未覆盖任何数据',
+        : '冲突尚未解决，请查看同步状态并核对两端数据。',
     });
   });
 
@@ -197,7 +198,7 @@ export function DataSyncSettings({ onDataChanged }: Props) {
         <div className="data-section-heading">
           <div>
             <h2 className="settings-section-title">本地 JSON 备份</h2>
-            <p className="settings-description">导入或导出个人资料、简历原文件、AI 配置和通用设置，不包含投递记录。</p>
+            <p className="settings-description">导入或导出个人资料、简历原文件、投递记录、刷题打卡、AI 配置和通用设置。</p>
           </div>
           <div className="data-heading-actions">
             <button
@@ -240,7 +241,7 @@ export function DataSyncSettings({ onDataChanged }: Props) {
         <div className="data-section-heading">
           <div>
             <h2 className="settings-section-title">WebDAV 同步</h2>
-            <p className="settings-description">以 ETag 条件请求安全同步同一份明文 JSON；投递记录会额外保留一份 CSV 副本；凭据仅保存在本机。</p>
+            <p className="settings-description">同步使用明文 JSON，并额外保存投递记录 CSV。AI 配置、API Key 和 WebDAV 账号密码不写入同步文件，下载也会保留本机配置。</p>
           </div>
           <span className={`sync-status sync-status-${metadata.status}`}>
             {STATUS_LABELS[metadata.status]}
@@ -342,7 +343,7 @@ export function DataSyncSettings({ onDataChanged }: Props) {
         <div className="confirm-layer" role="dialog" aria-modal="true" aria-labelledby="import-confirm-title">
           <div className="confirm-dialog">
             <h3 id="import-confirm-title">确认覆盖本地数据？</h3>
-            <p>导入会整体覆盖当前个人资料、简历、AI 配置和通用设置。此操作不能撤销。</p>
+            <p>导入会覆盖个人资料、简历、AI 配置和通用设置。备份中的投递记录、刷题打卡和 WebDAV 设置也会覆盖本机数据。此操作不能撤销。</p>
             <div className="sync-actions">
               <button className="btn btn-secondary" onClick={() => setConfirmingImport(false)}>取消</button>
               <button className="btn btn-primary" onClick={importBackup} disabled={busy !== null}>

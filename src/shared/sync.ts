@@ -52,14 +52,27 @@ function normalizeBusinessData(data: BackupData): BackupData {
   };
 }
 
-export function stableStringifyBusinessData(data: BackupData): string {
-  return JSON.stringify(sortedValue(normalizeBusinessData(data)));
+function syncData(data: BackupData): BackupData {
+  // V1 要求此字段存在。模型配置和密钥一起排除，避免把本机密钥与远端地址混用。
+  return { ...data, llmConfig: null };
 }
 
-export async function sha256BusinessData(data: BackupData): Promise<string> {
-  const bytes = new TextEncoder().encode(stableStringifyBusinessData(data));
+export function stableStringifyBusinessData(data: BackupData): string {
+  return JSON.stringify(sortedValue(normalizeBusinessData(syncData(data))));
+}
+
+async function sha256(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function sha256BusinessData(data: BackupData): Promise<string> {
+  return sha256(stableStringifyBusinessData(data));
+}
+
+function legacyHash(data: BackupData): Promise<string> {
+  return sha256(JSON.stringify(sortedValue(normalizeBusinessData(data))));
 }
 
 export function decideSyncAction(
@@ -94,7 +107,7 @@ async function setError(error: unknown, fallback: string): Promise<'error' | 'co
         const parsed = remote.exists ? parseAndValidateBackup(remote.json || '') : null;
         if (parsed?.success) {
           conflict = {
-            local: createBackupSummary(createBackupDocument(localData, extensionVersion())),
+            local: createBackupSummary(createBackupDocument(syncData(localData), extensionVersion())),
             remote: createBackupSummary(parsed.document),
           };
         }
@@ -136,24 +149,22 @@ async function syncApplicationRecordsCsvSidecar(
   await putRemoteApplicationRecordsCsv(config, serializeApplicationRecordsCsv(records));
 }
 
-async function upload(
-  data: BackupData,
-  localHash: string,
+async function writeRemoteBackup(
+  document: BackupDocument,
   etag: string | undefined,
   create: boolean,
   config: WebDAVConfig,
-  forceSidecarUpload = false,
-): Promise<void> {
+): Promise<string> {
   if (!create && !etag) {
     throw new WebDAVError(
       'MISSING_ETAG',
       '远端服务未提供 ETag，不支持安全覆盖；请改用支持 ETag 的 WebDAV 服务',
     );
   }
-  const document = createBackupDocument(data, extensionVersion());
+  const { webdavConfig: _credentials, ...shared } = document;
   const result = await putRemoteDocument(
     config,
-    serializeBackup(document),
+    serializeBackup({ ...shared, data: syncData(shared.data) }),
     create ? { type: 'create' } : { type: 'update', etag: etag as string },
   );
   let nextEtag = result.etag;
@@ -167,8 +178,49 @@ async function upload(
       '远端服务未提供 ETag，数据已上传但无法继续安全同步；请改用支持 ETag 的 WebDAV 服务',
     );
   }
+  return nextEtag;
+}
+
+async function upload(
+  data: BackupData,
+  localHash: string,
+  etag: string | undefined,
+  create: boolean,
+  config: WebDAVConfig,
+  forceSidecarUpload = false,
+): Promise<void> {
+  const nextEtag = await writeRemoteBackup(createBackupDocument(data, extensionVersion()), etag, create, config);
   await syncApplicationRecordsCsvSidecar(data.applicationRecords ?? [], config, forceSidecarUpload);
   await completeSync(localHash, nextEtag);
+}
+
+async function clearLegacyCredentials(
+  document: BackupDocument,
+  etag: string | undefined,
+  config: WebDAVConfig,
+): Promise<string | undefined> {
+  if (!document.data.llmConfig && !document.webdavConfig) return etag;
+  // 在替换本机数据前按 ETag 清理旧凭据。若远端已变化，保留本机数据并提示冲突。
+  return writeRemoteBackup(document, etag, false, config);
+}
+
+async function finishDownload(
+  document: BackupDocument,
+  remoteHash: string,
+  etag: string | undefined,
+  config: WebDAVConfig,
+  manual: boolean,
+): Promise<void> {
+  const nextEtag = await clearLegacyCredentials(document, etag, config);
+  await StorageService.applyRemoteBusinessData(document.data);
+  const data = await StorageService.getBackupData();
+  const hash = await sha256BusinessData(data);
+  if (hash !== remoteHash) {
+    await upload(data, hash, nextEtag, false, config, manual);
+    return;
+  }
+  await syncApplicationRecordsCsvSidecar(data.applicationRecords ?? [], config, manual);
+  await completeSync(hash, nextEtag);
 }
 
 export async function performSync(reason: string): Promise<SyncResultStatus> {
@@ -183,7 +235,6 @@ export async function performSync(reason: string): Promise<SyncResultStatus> {
   try {
     const localData = await StorageService.getBackupData();
     const localHash = await sha256BusinessData(localData);
-    const localDocument = createBackupDocument(localData, extensionVersion());
     const remote = await getRemoteDocument(config);
 
     let remoteDocument: BackupDocument | undefined;
@@ -195,33 +246,23 @@ export async function performSync(reason: string): Promise<SyncResultStatus> {
       remoteHash = await sha256BusinessData(remoteDocument.data);
     }
 
-    const action = decideSyncAction(
-      previous.lastSyncedHash,
-      localHash,
-      remoteHash,
-      remote.exists,
-    );
+    const baseHash = previous.lastSyncedHash;
+    let action = decideSyncAction(baseHash, localHash, remoteHash, remote.exists);
+    if (action === 'conflict' && baseHash && remoteDocument) {
+      // 旧基线包含模型配置。只有业务数据和旧基线完整匹配时，才自动判定单边变化。
+      if (baseHash === await legacyHash(localData)) action = 'download-remote';
+      else if (baseHash === await legacyHash(remoteDocument.data)) action = 'upload-local';
+    }
     if (action === 'create-remote') {
       await upload(localData, localHash, undefined, true, config, isManualSync);
-    } else if (action === 'no-change') {
-      await syncApplicationRecordsCsvSidecar(localData.applicationRecords ?? [], config, isManualSync);
-      await completeSync(localHash, remote.etag);
     } else if (action === 'upload-local') {
       await upload(localData, localHash, remote.etag, false, config, isManualSync);
-    } else if (action === 'download-remote' && remoteDocument) {
-      await StorageService.applyRemoteBusinessData(remoteDocument.data);
-      const effectiveLocalData = await StorageService.getBackupData();
-      const effectiveHash = await sha256BusinessData(effectiveLocalData);
-      if (effectiveHash === remoteHash) {
-        await syncApplicationRecordsCsvSidecar(
-          effectiveLocalData.applicationRecords ?? [],
-          config,
-          isManualSync,
-        );
-        await completeSync(effectiveHash, remote.etag);
-      } else {
-        await upload(effectiveLocalData, effectiveHash, remote.etag, false, config, isManualSync);
-      }
+    } else if (action === 'no-change' && remoteDocument) {
+      const etag = await clearLegacyCredentials(remoteDocument, remote.etag, config);
+      await syncApplicationRecordsCsvSidecar(localData.applicationRecords ?? [], config, isManualSync);
+      await completeSync(localHash, etag);
+    } else if (action === 'download-remote' && remoteDocument && remoteHash) {
+      await finishDownload(remoteDocument, remoteHash, remote.etag, config, isManualSync);
     } else if (remoteDocument) {
       await StorageService.saveSyncMetadata({
         ...previous,
@@ -229,7 +270,7 @@ export async function performSync(reason: string): Promise<SyncResultStatus> {
         etag: remote.etag,
         lastError: '本地和远端数据均有变化，请选择保留版本',
         conflict: {
-          local: createBackupSummary(localDocument),
+          local: createBackupSummary(createBackupDocument(syncData(localData), extensionVersion())),
           remote: createBackupSummary(remoteDocument),
         },
       });
@@ -294,16 +335,8 @@ async function performForceDownloadRemote(): Promise<SyncResultStatus> {
     if (!remote.exists) throw new Error('远端文件不存在，无法下载');
     const parsed = parseAndValidateBackup(remote.json || '');
     if (!parsed.success) throw new Error(`远端备份无效：${parsed.error.message}`);
-    await StorageService.applyRemoteBusinessData(parsed.document.data);
-    const effectiveLocalData = await StorageService.getBackupData();
-    const effectiveHash = await sha256BusinessData(effectiveLocalData);
     const remoteHash = await sha256BusinessData(parsed.document.data);
-    if (effectiveHash === remoteHash) {
-      await syncApplicationRecordsCsvSidecar(effectiveLocalData.applicationRecords ?? [], config, true);
-      await completeSync(effectiveHash, remote.etag);
-    } else {
-      await upload(effectiveLocalData, effectiveHash, remote.etag, false, config, true);
-    }
+    await finishDownload(parsed.document, remoteHash, remote.etag, config, true);
     return 'synced';
   } catch (error) {
     return await setError(error, '下载失败');

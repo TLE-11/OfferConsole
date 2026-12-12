@@ -10,7 +10,7 @@ import type { LLMConfig } from '../services/llm/types';
 import { normalizeApplicationRecords } from './applicationRecords.ts';
 import { normalizeWebDAVServerUrl } from '../services/webdav.ts';
 import { normalizeStudyCheckIns, type StudyCheckIn } from './studyCheckIns.ts';
-import { normalizeResumeLibrary } from './resumes.ts';
+import { normalizeEducationDegrees, normalizeResumeLibrary } from './resumes.ts';
 import { normalizeBirthDateValue, normalizePoliticalStatusValue } from './personal.ts';
 
 export const STORAGE_KEYS = {
@@ -38,11 +38,10 @@ export function normalizeUserProfile(profile: UserProfile): UserProfile {
     customInformation: profile.customInformation || [],
     education: (profile.education || []).map(education => ({
       ...education,
-      college: education.college || inferCollegeForKnownMockData(education.school, education.major),
-      educationType: education.educationType || '统招全日制',
+      college: education.college || '',
+      educationType: education.educationType || '',
       majorCategory: education.majorCategory || '',
-      academicDegree: education.academicDegree || inferAcademicDegree(education.degree),
-      degree: normalizeEducationLevel(education.degree),
+      ...normalizeEducationDegrees(education),
     })),
     experience: profile.experience || [],
     projects: profile.projects || [],
@@ -50,28 +49,6 @@ export function normalizeUserProfile(profile: UserProfile): UserProfile {
     certifications: profile.certifications || [],
     resumes: normalizeResumeLibrary(profile),
   } as UserProfile;
-}
-
-function inferAcademicDegree(degree?: string): string {
-  if (/博士/.test(degree || '')) return '博士';
-  if (/硕士|研究生/.test(degree || '')) return '硕士';
-  if (/本科|学士/.test(degree || '')) return '学士';
-  return '';
-}
-
-function normalizeEducationLevel(degree?: string): string {
-  const value = degree || '';
-  if (/博士/.test(value) && !/博士后/.test(value)) return '博士研究生';
-  if (/硕士|研究生|MBA|EMBA/i.test(value)) return '硕士研究生';
-  if (/本科|学士/.test(value)) return '本科';
-  return value;
-}
-
-function inferCollegeForKnownMockData(school?: string, major?: string): string {
-  if (school === '北京大学' && major === '计算机科学与技术') return '信息科学技术学院';
-  if (school === '浙江大学' && major === '软件工程') return '软件学院';
-  if (school === '北京市第四中学') return '理科实验班';
-  return '';
 }
 
 export class StorageService {
@@ -197,15 +174,29 @@ export class StorageService {
   }
 
   static async replaceBusinessData(data: BackupData, webdavConfig?: WebDAVConfig | null): Promise<void> {
+    await this.writeBusinessData(data, { llmConfig: data.llmConfig, webdavConfig });
+  }
+
+  static async applyRemoteBusinessData(data: BackupData): Promise<void> {
+    // 旧同步文件也可能带密钥或模型服务地址。整个配置留在本机，不读写本地凭据。
+    await this.writeBusinessData(data);
+  }
+
+  private static async writeBusinessData(
+    data: BackupData,
+    credentials?: { llmConfig: LLMConfig | null; webdavConfig?: WebDAVConfig | null },
+  ): Promise<void> {
     const values: Record<string, unknown> = {};
     const removals: string[] = [];
     const entries = [
       [STORAGE_KEYS.USER_PROFILE, data.userProfile],
-      [STORAGE_KEYS.LLM_CONFIG, data.llmConfig],
+      [STORAGE_KEYS.LLM_CONFIG, credentials?.llmConfig],
+      [STORAGE_KEYS.WEBDAV_CONFIG, credentials?.webdavConfig],
       [STORAGE_KEYS.SETTINGS, data.settings],
     ] as const;
 
     for (const [key, value] of entries) {
+      if (value === undefined) continue;
       if (value === null) removals.push(key);
       else values[key] = value;
     }
@@ -218,12 +209,6 @@ export class StorageService {
     if (Object.hasOwn(data, 'studyCheckIns')) {
       if (data.studyCheckIns === null) removals.push(STORAGE_KEYS.STUDY_CHECKINS);
       else values[STORAGE_KEYS.STUDY_CHECKINS] = normalizeStudyCheckIns(data.studyCheckIns);
-    }
-
-    // webdavConfig 仅在本地导入时恢复，同步下载不会覆盖本地凭据。
-    if (webdavConfig !== undefined) {
-      if (webdavConfig === null) removals.push(STORAGE_KEYS.WEBDAV_CONFIG);
-      else values[STORAGE_KEYS.WEBDAV_CONFIG] = webdavConfig;
     }
 
     if (Object.keys(values).length > 0) await chrome.storage.local.set(values);
@@ -259,10 +244,6 @@ export class StorageService {
 
   static async saveSyncMetadata(metadata: SyncMetadata): Promise<void> {
     await chrome.storage.local.set({ [STORAGE_KEYS.SYNC_METADATA]: metadata });
-  }
-
-  static async applyRemoteBusinessData(data: BackupData): Promise<void> {
-    await this.replaceBusinessData(data);
   }
 
   static async getApplicationRecords(): Promise<ApplicationRecord[]> {

@@ -102,7 +102,7 @@ export function AISettings({ dataRevision = 0 }: AISettingsProps) {
 
   const handleSave = async () => {
     const [response, rulesResponse] = await Promise.all([
-      MessageService.sendMessage<{ localSaved: boolean; sync: string }>({
+      MessageService.sendMessage({
         type: 'SAVE_LLM_CONFIG',
         payload: config,
       }),
@@ -116,9 +116,7 @@ export function AISettings({ dataRevision = 0 }: AISettingsProps) {
     setSaveFailed(!success);
     setSaveMessage(
       success
-        ? response.data?.sync === 'queued'
-          ? '已保存到本地，同步已排队'
-          : '已保存到本地'
+        ? '已保存到本地'
         : response.error || rulesResponse.error || '保存失败',
     );
     setTimeout(() => setSaved(false), 2000);

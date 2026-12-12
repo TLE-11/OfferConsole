@@ -33,6 +33,11 @@ export const REQUIRED_FEISHU_COLUMNS = [
   '公司',
   '岗位',
   '渠道',
+  '投递链接',
   '状态',
+  '工作地点',
+  '投递时间',
+  '备注',
   '本地记录ID',
+  '更新时间',
 ] as const;

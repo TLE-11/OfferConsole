@@ -271,3 +271,28 @@ test('简历解析缺少学院时按学校和学历层次使用手动资料补�
   assert.equal(selected.education[1]?.college, '智能装备学院');
   assert.equal(selected.education[1]?.academicDegree, '工学学士');
 });
+
+test('切换简历时不能跨学校、跨学历或按序号补入另一段经历的资料', () => {
+  const parsedProfile = createResumeProfileSnapshot({
+    rawText: '',
+    personal: {},
+    education: [
+      { school: '甲大学', degree: '硕士研究生' },
+      { school: '乙大学', degree: '本科' },
+      { school: '丙大学', degree: '博士研究生' },
+    ],
+    experience: [], projects: [], skills: [],
+  });
+  const profile = {
+    personal: {}, experience: [], projects: [], skills: [], certifications: [], customInformation: [],
+    education: [
+      { school: '甲大学', degree: '本科', college: '甲学院', educationType: '自考' },
+      { school: '丁大学', degree: '本科', college: '丁学院', educationType: '自考' },
+      { school: '戊大学', degree: '硕士研究生', college: '戊学院', educationType: '自考' },
+    ],
+    resumes: [createResumeVariant(legacyResume, { id: 'chosen', parsedProfile })],
+  } as any;
+  const selected = buildProfileForResume(profile, 'chosen');
+  assert.equal(selected.education.length, 3);
+  assert.ok(selected.education.every(item => !item.college && !item.educationType));
+});

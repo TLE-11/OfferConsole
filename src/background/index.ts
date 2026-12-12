@@ -33,7 +33,6 @@ import { NLPHelper } from '../utils/nlpHelper.ts';
 import { LLMService } from '../services/llm/llmService.ts';
 import { collectProfilePiiEntries } from '../services/llm/piiRedaction.ts';
 import { FeishuClient } from '../services/feishu/feishuClient.ts';
-import { REQUIRED_FEISHU_COLUMNS } from '../services/feishu/fieldMapping.ts';
 import {
   getFeishuConfig,
   getFeishuSyncStatus,
@@ -506,18 +505,11 @@ async function handleDeleteStudyCheckIn(id: string): Promise<MessageResponse> {
   }
 }
 
-/** 飞书连接测试：凭证可用 + 目标表存在 + 预检关键列缺失并给出指引 */
+/** 飞书连接测试：检查目标表及同步要写入的所有列 */
 async function handleTestFeishuConnection(config: FeishuConfig): Promise<MessageResponse> {
   try {
     const client = new FeishuClient(config);
-    const fieldNames = await client.listFieldNames();
-    const missing = REQUIRED_FEISHU_COLUMNS.filter(column => !fieldNames.includes(column));
-    if (missing.length > 0) {
-      return {
-        success: false,
-        error: `连接成功，但数据表缺少必要列：${missing.join('、')}。请按设置页下方的列名约定补建。`,
-      };
-    }
+    await client.testConnection();
     return { success: true };
   } catch (error) {
     return {
@@ -1195,10 +1187,9 @@ async function handleGetLLMConfig(): Promise<MessageResponse> {
 async function handleSaveLLMConfig(config: LLMConfig): Promise<MessageResponse> {
   try {
     const success = await StorageService.saveLLMConfig(config);
-    const sync = success ? await queueAutoSync('llm-save') : 'disabled';
     return {
       success,
-      data: success ? { localSaved: true, sync } : undefined,
+      data: success ? { localSaved: true, sync: 'disabled' } : undefined,
     };
   } catch (error) {
     return {

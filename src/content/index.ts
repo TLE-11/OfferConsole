@@ -20,6 +20,7 @@ import { getChineseFieldLabel } from '../shared/fieldLabels.ts';
 import { detectProblemFromPage } from '../shared/problemDetector.ts';
 import { buildProfileForResume, resolveResumeSelection } from '../shared/resumes.ts';
 import type {
+  DetectedField,
   FillResult,
   FocusedFieldWriteResult,
   LearnedFieldValue,
@@ -51,6 +52,7 @@ const visualRegionFillController = createVisualRegionFillController({
   onFillComplete: () => showFailureReview(formFiller.getLastFailures()),
 });
 let aiPageFillRunning = false;
+let quickFillRunning = false;
 let lastFocusedControl:
   | HTMLInputElement
   | HTMLTextAreaElement
@@ -140,11 +142,7 @@ function initializeDetection() {
   });
 }
 
-async function handleAIPageFill(resumeId?: string | null) {
-  if (aiPageFillRunning) {
-    showAIRegionStatus('AI 渐进补填已经在运行中').update('AI 渐进补填已经在运行中', 'warning');
-    return;
-  }
+async function handleAIPageFill(resumeId?: string | null, allowResume = true, fillId?: number) {
   aiPageFillRunning = true;
   const status = showAIRegionStatus('正在扫描整页表单...');
   const requestId = crypto.randomUUID();
@@ -172,9 +170,9 @@ async function handleAIPageFill(resumeId?: string | null) {
     }
     const fillProfile = buildProfileForResume(response.data, resumeId);
 
-    await formFiller.prepareDynamicSections(fillProfile);
     status.update('正在用本地资料快速填写已识别字段...');
-    const unmatched = await fillLocalFields(fillProfile);
+    const unmatched = await fillLocalFields(fillProfile, fillId, () => !cancelled);
+    if (cancelled) return;
     filledCount = formFiller.getFilledCount();
     // 紧急联系人等只接受用户明确补录的答案，不让模型从候选人资料里猜。
     for (const item of unmatched) {
@@ -184,12 +182,10 @@ async function handleAIPageFill(resumeId?: string | null) {
     }
     const scannedFields = collectPageScanFields();
     const selectedResume = resolveResumeSelection(response.data, resumeId);
-    const fileInputs = formDetector.findFileInputs();
-    if (selectedResume) {
-      for (const fileInput of fileInputs) {
-        await formFiller.uploadResume(fileInput, selectedResume.fileData, selectedResume.fileName);
-        uploadedResumeCount++;
-      }
+    const fileInput = allowResume && formDetector.getResumeTarget(selectedResume).input;
+    if (fileInput && selectedResume) {
+      await formFiller.uploadResume(fileInput, selectedResume);
+      uploadedResumeCount++;
     }
     if (scannedFields.length === 0) {
       status.update(
@@ -276,46 +272,54 @@ function scanLocalFields(profile: UserProfile, learned: Record<string, LearnedFi
   return { fields, unmatched, extras };
 }
 
-async function fillLocalFields(profile: UserProfile) {
+async function fillLocalFields(profile: UserProfile, fillId?: number, shouldContinue = () => true) {
   const learned = await getLearnedFieldValues();
-  formFiller.beginFillSession();
+  if (!shouldContinue()) return [];
+  formFiller.beginFillSession(fillId);
+  await formFiller.prepareDynamicSections(profile);
   let scan = scanLocalFields(profile, learned);
-  const initial = new Set([
-    ...scan.fields.map(field => field.element),
-    ...scan.unmatched.map(field => field.element),
-  ]);
-  await formFiller.fillForm(scan.fields, profile, learned);
-  await formFiller.fillElementValues(scan.extras.filter(item => !getControlValue(item.element)));
-
-  // 联动表单会在 change 后替换后续控件。只补扫一次，保留原行号和同一次撤销记录。
-  if (initial.size) {
-    await new Promise(resolve => setTimeout(resolve, 80));
-    scan = scanLocalFields(profile, learned);
-    if (scan.fields.some(field => !initial.has(field.element))) {
-      await formFiller.fillForm(scan.fields, profile, learned, initial);
+  const attempted = new Set<DetectedField['element']>();
+  // 联动可能异步替换或显示后续控件。每轮按完整页面编号，只补新控件，避免反复触发校验。
+  const maxPasses = 4;
+  let deadline = 0;
+  let passes = 0;
+  while (shouldContinue()) {
+    const revision = formDetector.controlRevision;
+    const targets = [...scan.fields, ...scan.extras].filter(({ element }) =>
+      !attempted.has(element) && !getControlValue(element));
+    if (targets.length) {
+      const changes = formFiller.changeCount;
+      await formFiller.fillForm(scan.fields, profile, learned, attempted);
+      await formFiller.fillElementValues(scan.extras.filter(({ element }) =>
+        !attempted.has(element) && !getControlValue(element)), shouldContinue);
+      for (const { element } of targets) attempted.add(element);
+      if (++passes >= maxPasses) break;
+      // 仅实际写入能触发后续联动。无关 DOM 变化不延长等待，超时仍补扫一次隐藏转可见的控件。
+      if (formFiller.changeCount !== changes) deadline = performance.now() + 1400;
     }
-    await formFiller.fillElementValues(scan.extras.filter(item => !initial.has(item.element)));
+    const remaining = deadline - performance.now();
+    if (!shouldContinue() || remaining <= 0) break;
+    await formDetector.waitForControlChange(revision, remaining);
+    scan = scanLocalFields(profile, learned);
   }
   return scan.unmatched;
 }
 
-async function fillSection(resumeId?: string | null): Promise<FillResult> {
+async function fillSection(resumeId?: string | null, allowResume = true, fillId?: number): Promise<FillResult> {
   const response = await sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' });
   if (!response.success || !response.data) throw new Error(response.error || '请先保存个人资料');
   const profile = buildProfileForResume(response.data, resumeId);
-  await formFiller.prepareDynamicSections(profile);
-  const unmatched = await fillLocalFields(profile);
+  const unmatched = await fillLocalFields(profile, fillId);
   const selected = resolveResumeSelection(response.data, resumeId);
   let uploadedCount = 0;
   let uploadFailures = 0;
-  if (selected) {
-    for (const input of formDetector.findFileInputs()) {
-      try {
-        await formFiller.uploadResume(input, selected.fileData, selected.fileName);
-        uploadedCount++;
-      } catch {
-        uploadFailures++;
-      }
+  const input = allowResume && formDetector.getResumeTarget(selected).input;
+  if (input && selected) {
+    try {
+      await formFiller.uploadResume(input, selected);
+      uploadedCount++;
+    } catch {
+      uploadFailures++;
     }
   }
 
@@ -432,7 +436,8 @@ function collectPageScanFields(): ScannedPageField[] {
       blockId,
       blockContext: `${getPageSectionName(section)}；${(block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500)}`,
     };
-  }).filter(field => !getControlValue(field.element) && !isThirdParty(FieldMatcher.extractIdentifiers(field.element)));
+  }).filter(field => !getControlValue(field.element) && formFiller.canAutoFillField(field.element)
+    && !isThirdParty(FieldMatcher.extractIdentifiers(field.element)));
 }
 
 function isLikelyApplicationControl(
@@ -985,7 +990,7 @@ function showFailureReview(failures: FillFailure[]): void {
 type ContentListener = Parameters<typeof chrome.runtime.onMessage.addListener>[0];
 const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   if (message.type === 'PING_CONTENT') {
-    sendResponse({ success: true, data: { ready: true } });
+    sendResponse({ success: true, data: { ready: true, lastFillId: formFiller.lastFillId } });
     return true;
   }
 
@@ -1038,11 +1043,20 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
     return true;
   }
 
+  if ((aiPageFillRunning || quickFillRunning)
+    && ['FILL_FORM', 'START_AI_PAGE_FILL', 'START_AI_REGION_FILL', 'UNDO_LAST_FILL'].includes(message.type)) {
+    sendResponse({ success: false, error: '当前页面正在填写，请完成后再操作' });
+    return false;
+  }
+
   if (message.type === 'FILL_FORM') {
-    fillSection(message.payload?.resumeId).then(data => {
+    quickFillRunning = true;
+    fillSection(message.payload?.resumeId, message.payload?.allowResume, message.payload?.fillId).then(data => {
       sendResponse({ success: true, data });
     }).catch((error) => {
       sendResponse({ success: false, error: error.message });
+    }).finally(() => {
+      quickFillRunning = false;
     });
     return true;
   }
@@ -1054,9 +1068,8 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
         return;
       }
       const previewProfile = buildProfileForResume(response.data, message.payload?.resumeId);
-      // 预览必须与正式填写使用相同的页面结构；否则默认只渲染一行经历的站点
-      // 会让用户误以为后续经历已丢失。
-      await formFiller.prepareDynamicSections(previewProfile);
+      const additions = formFiller.previewDynamicSections(previewProfile);
+      const resumeTarget = formDetector.getResumeTarget(resolveResumeSelection(response.data, message.payload?.resumeId));
       const learned = await getLearnedFieldValues();
       const { fields, extras } = scanLocalFields(previewProfile, learned);
       const items = formFiller.buildFillPreview(fields, previewProfile, learned);
@@ -1066,8 +1079,9 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
         data: {
           items,
           detectedCount: fields.length + extras.length,
-          hasResumeInput: Boolean(resolveResumeSelection(response.data, message.payload?.resumeId)
-            && formDetector.findFileInputs().length),
+          additions,
+          hasResumeInput: Boolean(resumeTarget.input),
+          resumeInputCount: resumeTarget.count,
         },
       });
     }).catch(error => {
@@ -1077,7 +1091,7 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   }
 
   if (message.type === 'UNDO_LAST_FILL') {
-    formFiller.undoLastFill().then((count) => {
+    formFiller.undoLastFill(message.payload?.fillId).then((count) => {
       sendResponse({ success: true, data: { count } });
     }).catch((error) => {
       sendResponse({ success: false, error: error instanceof Error ? error.message : '撤销失败' });
@@ -1086,7 +1100,7 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   }
 
   if (message.type === 'START_AI_PAGE_FILL') {
-    void handleAIPageFill(message.payload?.resumeId);
+    void handleAIPageFill(message.payload?.resumeId, message.payload?.allowResume, message.payload?.fillId);
     sendResponse({ success: true, data: { started: true } });
     return false;
   }
@@ -1110,7 +1124,7 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   }
 };
 
-// 断线恢复可能再次注入脚本。复用仍存活的监听器，避免一次预览触发两次“添加”。
+// 断线恢复可能再次注入脚本。复用仍存活的监听器，避免一次填写触发两次“添加”。
 function installContentScript() {
   const frame = globalThis as typeof globalThis & { __offerConsoleListener?: ContentListener };
   if (frame.__offerConsoleListener && chrome.runtime.onMessage.hasListener(frame.__offerConsoleListener)) return;

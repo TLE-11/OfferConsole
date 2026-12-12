@@ -1,4 +1,5 @@
 import type { FeishuConfig } from './types.ts';
+import { REQUIRED_FEISHU_COLUMNS } from './fieldMapping.ts';
 
 /**
  * 飞书 OpenAPI 客户端：tenant_access_token 自动缓存/刷新 + 多维表格记录 CRUD。
@@ -42,12 +43,13 @@ export class FeishuClient {
     this.config = config;
   }
 
-  /** 配置测试：能拿到 token 且目标数据表可访问（读取第一页字段定义） */
+  /** 同步会发送全部字段，包括值为空的列。 */
   async testConnection(): Promise<void> {
-    await this.apiFetch<{ fields?: unknown[] }>(
-      `/bitable/v1/apps/${this.config.appToken}/tables/${this.config.tableId}/fields?page_size=1`,
-      { method: 'GET' },
-    );
+    const fieldNames = await this.listFieldNames();
+    const missing = REQUIRED_FEISHU_COLUMNS.filter(column => !fieldNames.includes(column));
+    if (missing.length) {
+      throw new Error(`连接成功，但数据表缺少必要列：${missing.join('、')}。请按设置页下方的列名约定补建。`);
+    }
   }
 
   /** 列出数据表全部字段名，供 UI 预检缺失列 */

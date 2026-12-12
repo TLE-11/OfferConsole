@@ -335,9 +335,9 @@ export type Message =
   | { type: 'GET_USER_PROFILE'; payload?: null }
   | { type: 'SAVE_USER_PROFILE'; payload: UserProfile }
   | { type: 'PARSE_RESUME'; payload: { file: string; fileType: string; fileName: string; category?: string; rawText?: string; allowRawResume?: boolean } }
-  | { type: 'FILL_FORM'; payload?: { reusePreview?: boolean; resumeId?: string | null } | null }
+  | { type: 'FILL_FORM'; payload?: { reusePreview?: boolean; resumeId?: string | null; allowResume?: boolean; fillId?: number } | null }
   | { type: 'PREVIEW_FILL'; payload?: { resumeId?: string | null } | null }
-  | { type: 'UNDO_LAST_FILL'; payload?: null }
+  | { type: 'UNDO_LAST_FILL'; payload?: { fillId: number } | null }
   | { type: 'PING_CONTENT'; payload?: null }
   | { type: 'OPEN_INFO_OVERLAY'; payload?: { resumeId?: string | null } | null }
   | { type: 'SET_INFO_OVERLAY_RESUME'; payload: { resumeId?: string | null } }
@@ -367,7 +367,7 @@ export type Message =
   | { type: 'DELETE_APPLICATION_RECORD'; payload: { id: string } }
   | { type: 'EXPORT_APPLICATION_RECORDS_CSV'; payload?: null }
   | { type: 'IMPORT_APPLICATION_RECORDS_CSV'; payload: { csv: string } }
-  | { type: 'START_AI_PAGE_FILL'; payload?: { resumeId?: string | null } | null }
+  | { type: 'START_AI_PAGE_FILL'; payload?: { resumeId?: string | null; allowResume?: boolean; fillId?: number } | null }
   | { type: 'DETECT_FIELDS'; payload?: null }
   | { type: 'START_AI_REGION_FILL'; payload?: VisualRegionControlPayload | null }
   | { type: 'AI_FILL_VISUAL_REGION'; payload: VisualRegionFillPayload | VisualRegionFillRequestPayload }

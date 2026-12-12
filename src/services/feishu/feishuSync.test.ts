@@ -80,6 +80,7 @@ interface ApiCall {
 }
 
 function installFeishuApiMock(options?: {
+  columns?: string[];
   failNextCreates?: number;
   updateErrorOnce?: { code: number; msg: string };
   tokenInvalidOnce?: boolean;
@@ -112,7 +113,7 @@ function installFeishuApiMock(options?: {
       return json({
         code: 0,
         data: {
-          items: ['公司', '岗位', '渠道', '状态', '本地记录ID'].map(name => ({ field_name: name })),
+          items: (options?.columns ?? Object.keys(buildFeishuFields(record1))).map(name => ({ field_name: name })),
           has_more: false,
         },
       });
@@ -204,6 +205,22 @@ test('toFeishuDateMs 支持日期串与 ISO，空值/非法值返回 null', () =
 });
 
 // ---------- FeishuClient ----------
+
+test('连接测试拒绝仅含五个基础列的表，完整写入字段通过且不写记录', async () => {
+  const storage = installChromeStorageMock({});
+  const columns = ['公司', '岗位', '渠道', '状态', '本地记录ID'];
+  const api = installFeishuApiMock({ columns });
+  try {
+    const client = new FeishuClient(config);
+    await assert.rejects(client.testConnection(), /投递链接、工作地点、投递时间、备注、更新时间/);
+    columns.splice(0, columns.length, ...Object.keys(buildFeishuFields(record1)));
+    await client.testConnection();
+    assert.equal(api.db.records.size, 0);
+  } finally {
+    api.restore();
+    storage.restore();
+  }
+});
 
 test('tenant token 被缓存，多次调用只获取一次', async () => {
   const storage = installChromeStorageMock({});

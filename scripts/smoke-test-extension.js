@@ -227,10 +227,11 @@ async function checkDynamicFill(page, worker) {
   assert.ok(ready, '动态表单未加载插件');
   const tabId = await evaluate(worker, `(async () => {
     await chrome.storage.local.set({ settings: {}, userProfile: {
-      personal: { phone: '13800002222', email: 'late@example.com' },
+      personal: { name: '测试甲', phone: '13800002222', email: 'late@example.com' },
+      resumes: [{ id: 'pdf', fileName: 'resume.pdf', fileType: 'pdf', fileData: 'data:application/pdf;base64,JVBERi0xLjQ=' }],
       education: [
-        { school: '甲大学', startDate: '2018-09', endDate: '2022-06' },
-        { school: '乙大学', startDate: '2022-09', endDate: '2025-06' }
+        { school: '甲大学', degree: '本科', startDate: '2018-09', endDate: '2022-06' },
+        { school: '乙大学', degree: '本科', startDate: '2022-09', endDate: '2025-06' }
       ],
       experience: [
         { company: '甲公司', position: '研发', startDate: '2023-05', endDate: '2023-08' },
@@ -248,8 +249,8 @@ async function checkDynamicFill(page, worker) {
   await evaluate(worker, `chrome.scripting.executeScript({
     target: { tabId: ${tabId}, frameIds: [0] }, files: ['content.js']
   })`);
-  const send = type => evaluate(worker, `chrome.tabs.sendMessage(${tabId}, {
-    type: '${type}', payload: { resumeId: null, reusePreview: true }
+  const send = (type, resumeId = null) => evaluate(worker, `chrome.tabs.sendMessage(${tabId}, {
+    type: '${type}', payload: { resumeId: ${JSON.stringify(resumeId)}, reusePreview: true }
   }, { frameId: 0 })`);
   const rows = [
     ['甲大学', '2018-08', '2022-06'], ['乙大学', '2022-09', '2025-06'],
@@ -259,8 +260,12 @@ async function checkDynamicFill(page, worker) {
   for (const first of [true, false]) {
     const preview = await send('PREVIEW_FILL');
     assert.ok(preview?.success, JSON.stringify(preview));
-    const expected = first ? rows.flat().filter(value => value !== '2018-08') : [];
-    assert.deepEqual(preview.data.items.map(item => item.value), expected, '预览应按行列出待填项，排除已填日期');
+    const visible = first ? [rows[0], rows[2], rows[3], rows[4]] : [];
+    assert.deepEqual(preview.data.items.map(item => item.value), visible.flat().filter(value => value !== '2018-08'),
+      '预览应按当前可见行列出待填项，排除已填日期');
+    assert.deepEqual(preview.data.additions, first ? ['教育经历 · 乙大学', '项目经历 · 乙项目'] : []);
+    assert.equal(await evaluate(page, "document.querySelectorAll('#dynamic .row').length"), first ? 4 : 6,
+      '仅预览不能新增经历行');
     if (first) {
       await evaluate(page, `document.querySelector('#contact').insertAdjacentHTML('beforeend',
         '<label>邮箱<input type="email" name="email"></label>')`);
@@ -273,7 +278,7 @@ async function checkDynamicFill(page, worker) {
       recreated: document.querySelector('[data-recreated]')?.value
     })`);
     assert.deepEqual(actual, { rows, contact: ['', '', 'late@example.com'], recreated: '研发' });
-    assert.equal(fill.data.filledCount, first ? expected.length + 1 : 0, '首轮包含后加载的邮箱，第二轮没有新增写入');
+    assert.equal(fill.data.filledCount, first ? rows.flat().length : 0, '首轮排除已填日期，包含后加载的邮箱，第二轮没有新增写入');
     assert.equal(fill.data.pendingCount, 1, '只需补紧急联系电话，验证码由用户处理');
     assert.equal(fill.data.uploadedCount, 0);
   }
@@ -292,6 +297,57 @@ async function checkDynamicFill(page, worker) {
     assert.deepEqual(await evaluate(page, "Array.from(document.querySelectorAll('#dynamic input'), input => input.value)"), values);
   }
   console.log('✓ 平铺经历按条目对应，兼容独立标签及职位在公司之前的布局');
+
+  const setForm = html => evaluate(page, `document.querySelector('#dynamic').innerHTML = ${JSON.stringify(html)}`);
+  const values = () => evaluate(page, "Array.from(document.querySelectorAll('#dynamic input'), input => input.value)");
+  await setForm('<section><h2>基本信息</h2><label>姓名<input name=name></label></section>');
+  await evaluate(page, `(() => {
+    const section = document.querySelector('#dynamic section');
+    section.querySelector('input').addEventListener('input', () => setTimeout(() => {
+      section.insertAdjacentHTML('beforeend', '<label>邮箱<input name=email type=email required></label>');
+      section.querySelector('[name=email]').addEventListener('input', () => setTimeout(() => {
+        section.insertAdjacentHTML('beforeend', '<label>手机<input name=phone type=tel required></label>');
+      }, 900), { once: true });
+    }, 350), { once: true });
+  })()`);
+  assert.equal((await send('FILL_FORM')).data.filledCount, 3);
+  assert.deepEqual(await values(), ['测试甲', 'late@example.com', '13800002222']);
+  assert.equal((await send('FILL_FORM')).data.filledCount, 0);
+  assert.equal((await send('UNDO_LAST_FILL')).data.count, 3, '空操作不能清除前一次填充的撤销记录');
+  assert.deepEqual(await values(), ['', '', '']);
+
+  await setForm('<fieldset><legend>硕士研究生教育经历</legend><label>学校<input name=school></label>'
+    + '<label>学历<input name=degree></label><label>学习形式<input name=education_type></label></fieldset>');
+  assert.equal((await send('PREVIEW_FILL')).data.items.length, 0);
+  assert.equal((await send('FILL_FORM')).data.pendingCount, 3);
+  assert.deepEqual(await values(), ['', '', '']);
+
+  await setForm('<fieldset><legend>教育经历</legend><label>学校<input name=school value=乙大学></label>'
+    + '<label>入学时间<input type=month name=education_start_date></label></fieldset>');
+  assert.deepEqual((await send('PREVIEW_FILL')).data.items.map(item => item.value), ['2022-09']);
+  await send('FILL_FORM');
+  assert.deepEqual(await values(), ['乙大学', '2022-09']);
+
+  await setForm('<label>个人简历<input type=file name=resume accept=".pdf"></label>'
+    + '<label>成绩单附件<input type=file name=transcript_attachment accept=".jpg"></label>');
+  const files = () => evaluate(page, "Array.from(document.querySelectorAll('#dynamic input'), input => input.files[0]?.name || '')");
+  const selectFile = (index, name) => evaluate(page, `(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['fake'], ${JSON.stringify(name)}));
+    document.querySelectorAll('#dynamic input')[${index}].files = transfer.files;
+  })()`);
+  await selectFile(1, '成绩单.jpg');
+  assert.equal((await send('PREVIEW_FILL', 'pdf')).data.hasResumeInput, true);
+  assert.equal((await send('FILL_FORM', 'pdf')).data.uploadedCount, 1);
+  assert.deepEqual(await files(), ['resume.pdf', '成绩单.jpg']);
+  assert.equal((await send('UNDO_LAST_FILL')).data.count, 1);
+  assert.deepEqual(await files(), ['', '成绩单.jpg']);
+  await send('FILL_FORM', 'pdf');
+  await selectFile(0, '手选.pdf');
+  assert.equal((await send('FILL_FORM', 'pdf')).data.uploadedCount, 0);
+  assert.equal((await send('UNDO_LAST_FILL')).data.count, 0);
+  assert.deepEqual(await files(), ['手选.pdf', '成绩单.jpg']);
+  console.log('✓ 预览只读、延迟补填、空操作后撤销、学历不匹配和附件手动选择保护');
 }
 
 try {
@@ -349,6 +405,9 @@ try {
     } catch {}
   }
   if (!serviceWorker?.webSocketDebuggerUrl) throw new Error(`未找到 ${extensionName} 后台脚本`);
+  // 新装扩展会打开设置页。切回隔离浏览器的网申页，避免后台页定时器被节流。
+  await sendCdpCommand(webSocketUrl, 'Page.bringToFront', {});
+  assert.equal(await evaluate(webSocketUrl, 'document.visibilityState'), 'visible');
   const detection = await evaluate(serviceWorker.webSocketDebuggerUrl, `(async () => {
     // 不依赖 tab.url（无 host 授权的 tab 不暴露 URL，且 match pattern 不支持端口）：
     // 遍历所有窗口的所有 tab 发 PING_CONTENT，content.js 存活者即为测试页。
