@@ -117,6 +117,12 @@ export class FormDetector {
       identifiers.contextText = `${identifiers.contextText} ${question} 选项 ${getControlOptions(element).join(' / ')}`.trim();
     }
 
+    const section = getElementSection(element);
+    if (section && section !== 'personal') {
+      const heading = { education: '教育经历', experience: '实习经历', projects: '项目经历' }[section];
+      identifiers.contextText = heading + ' ' + identifiers.contextText;
+    }
+
     // 匹配字段类型
     let { fieldType, confidence } = FieldMatcher.matchFieldType(
       identifiers.name,
@@ -128,12 +134,25 @@ export class FormDetector {
       identifiers.contextText,
     );
 
+    // 区号和手机号同属一项。不能把整串手机号作为区号去搜索。
+    const phoneItem = element.closest('.next-form-item, [class*="formItem"]');
+    if (phoneItem && /手机|联系电话/.test(phoneItem.textContent || '')
+      && phoneItem.querySelector('.next-number-picker input, input[aria-label="number picker" i]')) {
+      if (element.matches('input[aria-label="number picker" i], .next-number-picker input')) {
+        if (!FieldMatcher.isThirdPartyContact(identifiers.name, identifiers.id, identifiers.placeholder,
+          identifiers.labelText, phoneItem.textContent || '') && !FieldMatcher.isVerificationCode(
+          identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.autocomplete)) {
+          fieldType = FieldType.PHONE;
+          confidence = 1;
+        }
+      } else if (fieldType === FieldType.PHONE && element.closest('.next-select')) return;
+    }
+
     // 两端共用 start_end_time，不能用容器名称推断每个输入框的方向。
     const side = getDateRangeSide(element);
     if (side && !FieldMatcher.isThirdPartyContact(
       identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.contextText,
     )) {
-      const section = getElementSection(element);
       const start = side === 'start';
       if (section === 'education') fieldType = start ? FieldType.EDUCATION_START_DATE : FieldType.GRADUATION_DATE;
       if (section === 'experience') fieldType = start ? FieldType.START_DATE : FieldType.END_DATE;

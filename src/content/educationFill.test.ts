@@ -1,8 +1,13 @@
+import { trackAddedRow } from './addedRows.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeUserProfile } from '../shared/storage.ts';
 import { FieldType, type DetectedField, type UserProfile } from '../shared/types.ts';
-import { FormFiller } from './formFiller.ts';
+import { getDateRangeSide } from './formSections.ts';
+import { fusionSelection } from './controlSemantics.ts';
+import { monthPair, setMonthRange } from './monthRange.ts';
+import { withReplyDeadline } from '../shared/message.ts';
+import { FormFiller, companyOrder } from './formFiller.ts';
 
 // 只模拟读取表单所需的 DOM。写入操作由浏览器冒烟测试覆盖。
 class Input {
@@ -146,4 +151,253 @@ test('没有填写学习形式、学院和学位时不从学校或学历推断�
   data.education[0].educationType = '自考';
   data.education[0].academicDegree = '工学学士';
   assert.deepEqual(filler.buildFillPreview(fields, data).map(item => item.value), ['甲学院', '自考', '工学学士']);
+});
+
+test('按学校分配学院与排名，缺失满分时不把单个绩点填进分数比', () => {
+  const fields = ['本科', '硕士'].flatMap(level =>
+    card(level, FieldType.SCHOOL, FieldType.COLLEGE, FieldType.RANKING, FieldType.GPA));
+  fields[0].element.value = '乙大学';
+  fields[4].element.value = '甲大学';
+  const gpa = fields[3].element;
+  const attr = gpa.getAttribute.bind(gpa);
+  gpa.getAttribute = key => key === 'placeholder' ? '实际绩点分数/绩点满分分数' : attr(key);
+  const data = profile(
+    { school: '甲大学', degree: '硕士', college: '甲学院', ranking: '前10%', gpa: '3.7' },
+    { school: '乙大学', degree: '本科', college: '乙学院', ranking: '前20%', gpa: '3.6' },
+  );
+  const preview = () => new FormFiller().buildFillPreview(fields, data).map(item => item.value);
+  assert.deepEqual(preview(), ['乙学院', '前20%', '甲学院', '前10%', '3.7']);
+  fields[0].element.value = '另一所大学';
+  assert.deepEqual(preview(), ['甲学院', '前10%', '3.7']);
+});
+
+test('下拉框中的空搜索框不覆盖已选学校、学院，空学院仍按学校补全', () => {
+  const data = profile(
+    { school: '甲大学', degree: '硕士', college: '甲学院' },
+    { school: '乙大学', degree: '本科', college: '乙学院' },
+  );
+  const fields = [...card('本科', FieldType.SCHOOL, FieldType.COLLEGE),
+    ...card('硕士', FieldType.SCHOOL, FieldType.COLLEGE)];
+  for (const [i, textContent] of ['乙大学', '已选学院', '甲大学', '请选择学院'].entries()) {
+    const element = fields[i].element;
+    const trigger = { textContent, matches: () => true, querySelectorAll: () => [element] };
+    element.closest = (selector: string) => selector.startsWith('button,') ? trigger as any : null;
+  }
+  assert.deepEqual(new FormFiller().buildFillPreview(fields, data).map(item => item.value), ['甲学院']);
+});
+
+test('项目和实习分栏时，每段日期、角色与描述均跟随本行主字段', () => {
+  const data = normalizeUserProfile({
+    experience: [
+      { company: '实习甲', position: '甲职位', description: '甲职责' },
+      { company: '实习乙', position: '乙职位', description: '乙职责' },
+    ],
+    projects: [{ name: '项目甲', role: '负责人', description: '项目描述甲', startDate: '2025-06', endDate: '2025-07' }],
+  } as UserProfile);
+  const job = card('实习经历', FieldType.COMPANY, FieldType.POSITION, FieldType.DESCRIPTION);
+  const project = card('项目经历', FieldType.PROJECT_NAME, FieldType.PROJECT_ROLE,
+    FieldType.PROJECT_START_DATE, FieldType.PROJECT_END_DATE, FieldType.PROJECT_DESCRIPTION);
+  for (const fields of [job, project]) {
+    const row = fields[0].element.parentElement!;
+    Object.assign(row, { matches: () => false, textContent: '说明'.repeat(350),
+      contains: (element: Element) => fields.some(field => field.element === element) });
+    for (const { element } of fields) Object.assign(element, { parentElement: {
+      children: [], parentElement: row, contains: (other: Element) => element === other,
+      matches: () => false, getAttribute: () => null,
+    } });
+  }
+  const preview = new FormFiller().buildFillPreview([...job, ...project], data);
+  assert.deepEqual(preview.map(item => item.value),
+    ['实习甲', '甲职位', '甲职责', '项目甲', '负责人', '2025-06', '2025-07', '项目描述甲']);
+});
+
+test('同名日期按一组起止时间区分两端，不跨无关日期猜测', () => {
+  const controls = ['选择日期', '选择日期'].map(placeholder => ({
+    placeholder, getAttribute: () => placeholder, closest: () => null, getClientRects: () => [1],
+  }));
+  const container = { textContent: '起止时间 - 至今', querySelectorAll: () => controls };
+  const pair = controls.map(input => Object.assign(input, { parentElement: container })) as unknown as HTMLInputElement[];
+  assert.deepEqual(pair.map(getDateRangeSide), ['start', 'end']);
+  container.textContent = '出生日期 证件有效期';
+  assert.deepEqual(pair.map(getDateRangeSide), [undefined, undefined]);
+});
+
+test('空项目模块只预览添加按钮，禁用、保存、投递和提交按钮不得操作', () => {
+  const data = profile();
+  data.projects = [{ name: '甲项目' }] as UserProfile['projects'];
+  class Button {
+    form = {};
+    textContent = '添加';
+    type = 'button';
+    getClientRects() { return [1]; }
+    getAttribute() { return null; }
+    closest() { return null; }
+    matches() { return false; }
+    click() { assert.fail('预览不能点击按钮'); }
+  }
+  const button = new Button();
+  const heading = { tagName: 'LEGEND', textContent: '项目经历' };
+  const module = {
+    children: [heading], textContent: '项目经历 添加',
+    getAttribute: () => null, getClientRects: () => [1],
+    querySelector: () => heading,
+    querySelectorAll: (selector: string) => selector.startsWith('button') ? [button] : [],
+  };
+  Object.assign(globalThis, { HTMLButtonElement: Button });
+  Object.assign(document, { querySelectorAll: (selector: string) => selector.startsWith('button') ? [button] : [module] });
+  const preview = () => new FormFiller().previewDynamicSections(data);
+  assert.deepEqual(preview(), ['项目经历 · 甲项目']);
+  for (const label of ['保存', '添加并投递', '添加项目附件', '新增教育经历']) {
+    button.textContent = label;
+    assert.deepEqual(preview(), []);
+  }
+  button.textContent = '添加';
+  button.type = 'submit';
+  assert.deepEqual(preview(), []);
+  button.type = 'button';
+  button.matches = () => true;
+  assert.deepEqual(preview(), []);
+});
+
+test('已有公司先占位，简称命中后补另一家，多义简称及陌生公司不猜', () => {
+  const jobs = ['甲科技有限公司（甲工）', '乙出行有限公司（乙行）'];
+  assert.deepEqual(companyOrder(['', '甲工'], jobs), [1, 0]);
+  assert.deepEqual(companyOrder(['北京乙行科技有限公司'], jobs), [1, 0]);
+  assert.deepEqual(companyOrder(['乙行', ''], jobs), [1, 0]);
+  assert.deepEqual(companyOrder(['完全不同', ''], jobs), [-1, -1]);
+  assert.deepEqual(companyOrder(['甲工', ''], [...jobs, '甲服务（甲工）']), [-1, -1]);
+  assert.deepEqual(companyOrder(['北京星云无线发展有限公司', ''], [jobs[0], '北京星云无限发展有限公司']), [-1, 0]);
+  assert.deepEqual(companyOrder(['北京星云新材料公司', ''], [jobs[0], '北京星云新能源有限公司']), [-1, -1]);
+});
+
+test('实习顺序颠倒，已有公司只补对应描述，第二行不复用第一行', () => {
+  const data = normalizeUserProfile({ experience: [
+    { company: '甲公司', description: '甲职责' }, { company: '乙公司', description: '乙职责' },
+  ] } as UserProfile);
+  const row = () => card('实习经历', FieldType.COMPANY, FieldType.DESCRIPTION);
+  const fields = [...row(), ...row()];
+  fields[0].element.value = '乙公司';
+  assert.deepEqual(new FormFiller().buildFillPreview(fields, data).map(item => item.value), ['乙职责', '甲公司', '甲职责']);
+});
+
+test('学校提示与临时搜索词均不算已选，标签回显才算已选', () => {
+  let textContent = '务必输入学校全称，国内请使用中文';
+  const select = {
+    querySelector: (selector: string) => selector === '.next-select-values' ? { textContent } : null,
+    querySelectorAll: () => [],
+  };
+  const input = Object.assign(new Input('school', {}), { value: '甲学校', closest: () => select });
+  assert.equal(fusionSelection(input as unknown as HTMLInputElement), '');
+  textContent = '乙学校';
+  assert.equal(fusionSelection(input as unknown as HTMLInputElement), '乙学校');
+});
+
+test('官网双月历只匹配同组起止日期，已有值及不完整区间禁止点击', async () => {
+  const locationBefore = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  try {
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: 'campus-talent.alibaba.com' } });
+    const parent = { querySelectorAll: (): HTMLInputElement[] => pair };
+    const pair: HTMLInputElement[] = ['起始日期', '结束日期'].map(placeholder => ({
+      parentElement: parent, matches: () => true, placeholder, value: '', click: () => assert.fail('不得打开日历'),
+    } as unknown as HTMLInputElement));
+    assert.deepEqual(monthPair(pair[0]), pair);
+    assert.equal(await setMonthRange(pair, ['2025-02', '']), false);
+    assert.equal(await setMonthRange(pair, ['2025-08', '2025-02']), false);
+    pair[0].value = '2024-01';
+    assert.equal(await setMonthRange(pair, ['2025-02', '2025-09']), false);
+    pair.push(pair[1]);
+    assert.equal(monthPair(pair[0]), undefined);
+  } finally {
+    if (locationBefore) Object.defineProperty(globalThis, 'location', locationBefore);
+    else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
+test('消息超时只结束等待，不重发填写操作，正常返回不受影响', async () => {
+  let calls = 0;
+  const slow = () => { calls++; return new Promise(() => {}); };
+  await assert.rejects(withReplyDeadline(slow(), 8, '先核对页面'), /先核对页面/);
+  assert.equal(calls, 1);
+  assert.equal(await withReplyDeadline(Promise.resolve(7), 100, '超时'), 7);
+});
+
+test('两段教育连续填写，首段预回显后仍须确认并关闭弹层，不能点到表单提交', async () => {
+  const originalQuery = document.querySelectorAll;
+  const style = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+  const visible = { getClientRects: () => [1], matches: () => false, isConnected: true };
+  let open = false;
+  let confirmations = 0;
+  const editors = [0, 1].map(() => ({ ...visible, value: '' }));
+  const confirm = {
+    ...visible, textContent: '确定', getAttribute: () => null,
+    click: () => { confirmations++; open = false; },
+  };
+  const submit = { ...confirm, form: {}, type: 'submit', click: () => assert.fail('不应提交') };
+  const buttons = [submit, confirm, { ...visible, textContent: '2024' }, { ...visible, textContent: '2025' }];
+  const fill = async () => {
+    const pair = [0, 1].map(() => ({
+      ...visible, value: '', click: () => { open = true; editors.forEach(input => { input.value = ''; }); },
+    }));
+    const tables = ['2024-09', '2025-06'].map((date, i) => ({
+      querySelectorAll: () => [{
+        ...visible, textContent: i ? '6月' : '9月',
+        click: () => { pair[i].value = editors[i].value = date; },
+      }],
+    }));
+    const panel = {
+      ...visible, contains: () => true,
+      querySelectorAll: (selector: string) => selector === 'table' ? tables : buttons,
+    };
+    editors.forEach(input => Object.assign(input, { parentElement: panel }));
+    return setMonthRange(pair as unknown as HTMLInputElement[], ['2024-09', '2025-06']);
+  };
+  try {
+    Object.assign(globalThis, { getComputedStyle: () => ({ visibility: 'visible' }) });
+    Object.assign(document, { querySelectorAll: () => open ? editors : [] });
+    assert.equal(await fill(), true);
+    assert.equal(await fill(), true);
+    assert.equal(confirmations, 2);
+    assert.equal(open, false);
+  } finally {
+    document.querySelectorAll = originalQuery;
+    if (style) Object.defineProperty(globalThis, 'getComputedStyle', style);
+    else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+  }
+});
+
+test('不能撤掉用户后来编辑的新增行，也不能删同模块旧行', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const button = Object.getOwnPropertyDescriptor(globalThis, 'HTMLButtonElement');
+  const element = () => Object.assign(new Input('', {}), {
+    addEventListener() {}, removeEventListener() {},
+  }) as unknown as HTMLInputElement;
+  const old = element();
+  const added = [element(), element()];
+  let deletes = 0;
+  const action = (contents: HTMLInputElement[]) => ({
+    textContent: '删除这段经历', getClientRects: () => [1], matches: () => false,
+    closest: () => null, querySelector: () => null, getAttribute: () => null,
+    parentElement: { contains: (input: HTMLInputElement) => contents.includes(input) },
+    click: () => { assert.ok(!contents.includes(old)); deletes++; },
+  });
+  const module = {
+    isConnected: true, contains: () => true, querySelectorAll: (selector: string) =>
+      selector.startsWith('input') ? [old, ...added] : [action([old]), action(added)],
+  } as unknown as HTMLElement;
+  try {
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: 'zhaopin.meituan.com' } });
+    Object.assign(globalThis, { HTMLButtonElement: class {} });
+    const row = trackAddedRow(module, [old]);
+    added[0].value = '用户后来填的公司';
+    assert.equal(row?.remove(), false);
+    assert.equal(deletes, 0);
+    added[0].value = '';
+    assert.equal(trackAddedRow(module, [old])?.remove(), true);
+    assert.equal(deletes, 1);
+  } finally {
+    if (button) Object.defineProperty(globalThis, 'HTMLButtonElement', button);
+    else Reflect.deleteProperty(globalThis, 'HTMLButtonElement');
+    if (original) Object.defineProperty(globalThis, 'location', original);
+    else Reflect.deleteProperty(globalThis, 'location');
+  }
 });

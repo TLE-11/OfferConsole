@@ -142,3 +142,27 @@ test('推荐人和证明人字段不会套用候选人本人资料', () => {
   assert.equal(refereePhone.fieldType, FieldType.UNKNOWN);
   assert.equal(referenceName.fieldType, FieldType.UNKNOWN);
 });
+
+test('交换生、语言、证件类型和学历选中值不能借用其它字段', () => {
+  for (const label of ['该学历是否为交换生', '语言能力', '英语能力', '证件类型', '居民身份证', '大学本科']) {
+    assert.equal(match(label), FieldType.UNKNOWN, label);
+  }
+  assert.equal(match('证件号码'), FieldType.ID_CARD);
+  assert.equal(match('成绩排名'), FieldType.RANKING);
+  assert.equal(match('GPA-BASE'), FieldType.UNKNOWN);
+  assert.equal(match('描述', '竞赛'), FieldType.UNKNOWN);
+  assert.equal(match('description'), FieldType.UNKNOWN);
+  assert.equal(match('department', '工作经历'), FieldType.UNKNOWN);
+});
+
+test('项目角色、描述与实习混合模块的日期按语义分开', () => {
+  assert.equal(match('在项目中担任的角色'), FieldType.PROJECT_ROLE);
+  assert.equal(match('描述', '项目经历'), FieldType.PROJECT_DESCRIPTION);
+  assert.equal(match('请输入描述内容', '项目经历'), FieldType.PROJECT_DESCRIPTION);
+  assert.equal(match('描述', '实习经历'), FieldType.DESCRIPTION);
+  assert.equal(match('起始日期', '教育情况'), FieldType.EDUCATION_START_DATE);
+  assert.equal(match('结束日期', '教育情况'), FieldType.GRADUATION_DATE);
+  assert.equal(match('起始日期', '实习/项目经历'), FieldType.START_DATE);
+  assert.equal(match('职位或职责', '实习/项目经历'), FieldType.POSITION);
+  assert.equal(match('公司或组织名称', '实习/项目经历'), FieldType.COMPANY);
+});

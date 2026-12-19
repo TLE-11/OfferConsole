@@ -38,6 +38,12 @@ export class FieldMatcher {
 
     const primary = normalize([name, id, placeholder, labelText, autocomplete].join(' '));
     const htmlType = type.toLowerCase();
+    // 问题中的“学历”“能力”以及已选选项，不能当成可以写入的资料字段。
+    if (/交换生|是否交换|(?:语言|外语|英语|日语)能力|证件(?:类型|种类)|身份证类型/.test(primary)
+      || /^(?:居民身份证|大学本科|大学专科|硕士研究生|博士研究生)$/.test(primary)) return unknown;
+    if (/成绩排名|专业排名|年级排名|班级排名|(?:^|\s)ranking(?:$|\s)/.test(primary)) {
+      return { fieldType: FieldType.RANKING, confidence: 0.98 };
+    }
     if (/(?:身份证|证件)(?:有效期|到期|签发)|(?:申请|应聘|期望|意向|目标)(?:的)?(?:岗位|职位)|(?:岗位|职位)意向/.test(primary)) return unknown;
     if (htmlType === 'email' || containsPattern(primary, 'email')) return { fieldType: FieldType.EMAIL, confidence: 1 };
     if (htmlType === 'tel' || /(?:^|\s)(?:phone|mobile|tel|telephone|cellphone)(?:$|\s)|手机|电话/.test(primary)) {
@@ -57,23 +63,25 @@ export class FieldMatcher {
 
     // 日期、专业等字段也常带 school 前缀，company_name 中的 name 也不代表本人姓名。
     if (/(?:工作|实习|岗位|职位)(?:内容|描述|职责)/.test(primary)) return { fieldType: FieldType.DESCRIPTION, confidence: 0.98 };
-    if (/公司名称|单位名称|(?:^|\s)(?:company|employer|organization)\s*name(?:$|\s)/.test(primary)) return { fieldType: FieldType.COMPANY, confidence: 0.98 };
-    if (/职位名称|岗位名称|(?:^|\s)(?:position|job|post)\s*(?:name|title)(?:$|\s)/.test(primary)) return { fieldType: FieldType.POSITION, confidence: 0.98 };
+    if (/部门名称|所在部门/.test(primary) || (work.test(context) && containsPattern(primary, 'department'))) return unknown;
+    if (/公司名称|公司或组织名称|单位名称|(?:^|\s)(?:company|employer|organization)\s*name(?:$|\s)/.test(primary)) return { fieldType: FieldType.COMPANY, confidence: 0.98 };
+    if (/职位名称|职位或职责|岗位名称|(?:^|\s)(?:position|job|post)\s*(?:name|title)(?:$|\s)/.test(primary)) return { fieldType: FieldType.POSITION, confidence: 0.98 };
     if (/学校所在地|院校所在地|(?:学校|院校|公司|单位)(?:所在)?(?:地址|地点|城市)|(?:^|\s)(?:school|company|university)\s+(?:location|address|city)(?:$|\s)/.test(primary)) return unknown;
     if (project.test(context) && !work.test(context) && !education.test(context)) {
       if (/项目名称|(?:^|\s)(?:project\s*name|name)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_NAME, confidence: 0.98 };
-      if (/项目角色|项目职责|(?:^|\s)(?:project\s*role|role)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_ROLE, confidence: 0.98 };
+      if (/项目角色|项目职责|项目中担任的角色|(?:^|\s)(?:project\s*role|role)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_ROLE, confidence: 0.98 };
       if (isStart) return { fieldType: FieldType.PROJECT_START_DATE, confidence: 0.96 };
       if (isEnd) return { fieldType: FieldType.PROJECT_END_DATE, confidence: 0.96 };
       if (/项目成果|项目业绩|(?:^|\s)(?:achievement|result|outcome)s?(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_ACHIEVEMENTS, confidence: 0.96 };
       if (/技术栈|项目技术|(?:^|\s)(?:technologies|technology|tech\s*stack)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_TECHNOLOGIES, confidence: 0.96 };
-      if (/项目描述|项目内容|(?:^|\s)(?:description|detail|content)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_DESCRIPTION, confidence: 0.96 };
+      if (/项目描述|项目内容|^(?:请输入)?描述(?:内容)?$|(?:^|\s)(?:description|detail|content)(?:$|\s)/.test(primary)) return { fieldType: FieldType.PROJECT_DESCRIPTION, confidence: 0.96 };
     }
 
     if (/学历类型|学习形式|培养方式|(?:^|\s)(?:education\s*type|study\s*type)(?:$|\s)/.test(primary)) return { fieldType: FieldType.EDUCATION_TYPE, confidence: 1 };
     if (/专业类别|专业大类|学科类别|学科门类|一级学科|所属专业类|(?:^|\s)(?:major\s*category|discipline\s*category)(?:$|\s)/.test(primary)) return { fieldType: FieldType.MAJOR_CATEGORY, confidence: 1 };
     if (/学位名称|授予学位|学位|(?:^|\s)(?:academic\s*degree|degree\s*awarded)(?:$|\s)/.test(primary)) return { fieldType: FieldType.ACADEMIC_DEGREE, confidence: 1 };
     if (/学历层次|毕业学历|教育程度|(?:^|\s)(?:degree(?:\s*level)?|education\s*level)(?:$|\s)/.test(primary)) return { fieldType: FieldType.DEGREE, confidence: 1 };
+    if (/gpa\s*base|绩点满分|满分绩点/.test(normalize(name + ' ' + id + ' ' + labelText))) return unknown;
     if (/绩点|(?:^|\s)gpa(?:$|\s)/.test(primary)) return { fieldType: FieldType.GPA, confidence: 0.98 };
     if (/专业技能/.test(primary)) return { fieldType: FieldType.SKILLS, confidence: 0.98 };
     if (/毕业专业|专业名称|所学专业|(?:^|\s)major(?:$|\s)/.test(primary)) return { fieldType: FieldType.MAJOR, confidence: 0.98 };
@@ -102,6 +110,13 @@ export class FieldMatcher {
           tied = false;
         } else if (confidence === best.confidence && fieldType !== best.fieldType) tied = true;
       }
+    }
+    // 独立的“描述”也可能是竞赛、作品或奖项说明，不能默认取工作经历。
+    if (!tied && best.fieldType === FieldType.DESCRIPTION) {
+      if (project.test(context) && !work.test(context) && !education.test(context)) {
+        return { fieldType: FieldType.PROJECT_DESCRIPTION, confidence: 0.96 };
+      }
+      if (!work.test(context)) return unknown;
     }
     return tied ? unknown : best;
   }
@@ -154,13 +169,16 @@ function getNearbyLabelText(element: Element): string {
   const usable = (candidate: Element | null): string => {
     if (!candidate || candidate.contains(element) || candidate.querySelector('input, textarea, select')) return '';
     const text = (candidate.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/^\d+\s*\/\s*\d+$|^请选择|^请输入|^添加|^删除/.test(text)
+      || candidate.matches('button, [role=button], [role=option], [aria-selected], [class*="selected" i]')) return '';
     return text.length >= 2 && text.length <= 120 && /[\p{L}\p{N}]/u.test(text) ? text : '';
   };
 
   const sibling = usable(element.previousElementSibling);
   if (sibling) return sibling;
   let current = element.parentElement;
-  for (let depth = 0; current && depth < 4; depth++, current = current.parentElement) {
+  for (let depth = 0; current && depth < 6; depth++, current = current.parentElement) {
+    if (current.querySelectorAll('input:not([type="hidden"]), textarea, select').length > 2) break;
     const direct = Array.from(current.children)
       .filter(child => !child.contains(element))
       .map(usable)

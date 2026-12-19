@@ -93,10 +93,44 @@ export function getControlOptions(element: FormControl): string[] {
   return [];
 }
 
+// 部分站点把当前选择渲染在按钮里，内部空 input 仅供搜索。
+function selectedText(input: HTMLInputElement): string {
+  const trigger = input.closest('button, [role="button"]')
+    || input.closest('[class*="select" i], [class*="dropdown" i]');
+  if (!trigger || trigger.querySelectorAll('input:not([type="hidden"])').length !== 1) return '';
+  const value = trigger.matches('button, [role="button"]') ? trigger : trigger.querySelector(
+    '[class*="selected" i], [class*="singleValue" i], [class*="select-value" i], [aria-selected="true"]',
+  );
+  const text = normalizeText(value?.textContent?.replace(/[\uE000-\uF8FF]/g, ''));
+  return /^(?:请选择|请输入|选择|搜索)/.test(text) ? '' : text;
+}
+
+// Fusion 的搜索框只是临时查询，已选文字在旁边的标签内。
+export function fusionSelection(input: HTMLInputElement): string | undefined {
+  const select = input.closest<HTMLElement>('.next-select, .next-combobox');
+  if (!select) return;
+  const labels = select.querySelectorAll('.next-select-values-item, .next-select-value, .next-tag-body');
+  const display = select.querySelector('.next-select-values');
+  const value = normalizeText((labels.length ? Array.from(labels, item => item.textContent).join('、')
+    : display?.textContent || '').replace(/[\uE000-\uF8FF]/g, ''));
+  const placeholder = select.querySelector('.next-select-placeholder, .next-input-placeholder');
+  if (value === normalizeText(placeholder?.textContent || input.placeholder || '')
+    || /^(?:请选择|请输入|务必输入)/.test(value)) return '';
+  return value;
+}
+
 export function getLogicalControlValue(element: FormControl): string {
   if (isChoiceControl(element)) {
     const selected = getChoiceGroup(element).filter(choice => choice.checked);
     return selected.map(choice => getChoiceLabel(choice) || choice.value).filter(Boolean).join(', ');
+  }
+  if (element instanceof HTMLInputElement) {
+    const selected = fusionSelection(element);
+    if (selected !== undefined) return selected;
+  }
+  if (element instanceof HTMLInputElement && !element.value) {
+    const displayed = selectedText(element);
+    if (displayed) return displayed;
   }
   if (element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
     const container = element.closest<HTMLElement>(

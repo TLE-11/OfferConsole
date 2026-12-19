@@ -469,6 +469,7 @@ export enum FieldType {
   DEGREE = 'degree',
   ACADEMIC_DEGREE = 'academicDegree',
   GPA = 'gpa',
+  RANKING = 'ranking',
   SELF_EVALUATION = 'selfEvaluation',
   EDUCATION_START_DATE = 'educationStartDate',
   GRADUATION_DATE = 'graduationDate',
