@@ -105,7 +105,7 @@ export const FIELD_PATTERNS: Record<string, string[]> = {
   [FieldType.PROJECT_TECHNOLOGIES]: ['projecttechnologies', 'project_technologies', '技术栈', '项目技术'],
   [FieldType.SKILLS]: [
     'skill', 'skills', 'ability', 'competency', 'expertise',
-    '技能', '专业技能', '掌握技能', '能力', 'technical'
+    '技能', '专业技能', '掌握技能', '技术能力', 'technical'
   ],
   [FieldType.RESUME_FILE]: [
     'resume', 'cv', 'curriculum', 'attachment', 'file', 'upload',

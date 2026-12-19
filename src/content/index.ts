@@ -860,7 +860,9 @@ function showFailureReview(failures: FillFailure[]): void {
     row.style.cssText = 'padding:12px;border:1px solid #d5e6e1;border-radius:12px;background:#fff;';
     label.textContent = failure.label || failure.fieldType;
     label.style.cssText = 'margin-bottom:7px;font-weight:700;color:#163b43;';
-    reason.textContent = failure.attemptedValue
+    reason.textContent = failure.incompleteRange
+      ? '请在网页上补全这段经历的起止时间，插件已保留原值。'
+      : failure.attemptedValue
       ? `已尝试“${failure.attemptedValue.slice(0, 80)}”，但网页没有接受。`
       : '个人资料中没有找到这个问题的答案，请补充。';
     reason.style.cssText = 'margin:-2px 0 8px;color:#607477;font-size:12px;';
@@ -1091,11 +1093,13 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   }
 
   if (message.type === 'UNDO_LAST_FILL') {
+    quickFillRunning = true;
     formFiller.undoLastFill(message.payload?.fillId).then((count) => {
-      sendResponse({ success: true, data: { count } });
+      document.getElementById('job-applymate-failure-review')?.remove();
+      sendResponse({ success: true, data: { count, remainingRows: formFiller.remainingRows, remainingFields: formFiller.remainingFields } });
     }).catch((error) => {
       sendResponse({ success: false, error: error instanceof Error ? error.message : '撤销失败' });
-    });
+    }).finally(() => { quickFillRunning = false; });
     return true;
   }
 

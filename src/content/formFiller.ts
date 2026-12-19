@@ -1,4 +1,6 @@
-import { findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
+import { rowInputs, trackAddedRow } from './addedRows';
+import { monthPair, setMonthRange, clearPicker } from './monthRange';
+import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
 import { canSelectResume, resumeMimeType } from './resumeUpload';
 import { FieldType } from '../shared/types';
@@ -20,6 +22,7 @@ import {
   getChoiceQuestion,
   getControlOptions,
   getLogicalControlValue,
+  fusionSelection,
   doesChoiceMatch,
   isChoiceControl,
   normalizeComparable,
@@ -31,6 +34,7 @@ export interface FillFailure {
   fieldType: string;
   label: string;
   attemptedValue: string;
+  incompleteRange?: boolean;
 }
 
 const EDUCATION_FIELD_TYPES = new Set<FieldType>([
@@ -42,6 +46,7 @@ const EDUCATION_FIELD_TYPES = new Set<FieldType>([
   FieldType.DEGREE,
   FieldType.ACADEMIC_DEGREE,
   FieldType.GPA,
+  FieldType.RANKING,
   FieldType.EDUCATION_START_DATE,
   FieldType.GRADUATION_DATE,
 ]);
@@ -67,7 +72,46 @@ const PROJECT_FIELD_TYPES = new Set<FieldType>([
 type UndoValue = string | boolean | number | File | null;
 type RepeatedSection = Exclude<FormSection, 'personal'>;
 
+// 先给已有公司占位，再把剩余经历放到空行。明确的简称和全称均可匹配。
+export function companyOrder(existing: string[], companies: string[]): number[] {
+  const parts = (company: string) => company.split(/[()（）]/).map(normalizeComparable).filter(Boolean);
+  const keys = companies.map(parts);
+  const used = new Set<number>();
+  const result = existing.map(value => {
+    const current = normalizeComparable(value);
+    if (!current) return -1;
+    const matches = keys.flatMap(([name, ...aliases], i) =>
+      name && (name === current || parts(value).includes(name)
+        || aliases.some(alias => alias.length >= 2 && !/^(集团|中国|北京|上海|深圳|实习|总部)$/.test(alias)
+          && (alias === current || current.includes(alias) && /公司$/.test(current)))) ? [i] : []);
+    if (matches.length !== 1 || used.has(matches[0])) return -1;
+    used.add(matches[0]);
+    return matches[0];
+  });
+  // 公司只有简称、拼写不一致时，不能把未知公司的描述写进已有行。
+  const remaining = companies.map((_, i) => i).filter(i => !used.has(i));
+  for (let i = 0; i < existing.length; i++) {
+    if (result[i] >= 0) continue;
+    if (existing[i]) {
+      const current = normalizeComparable(existing[i]);
+      // 全称仅一字不同，只占用名额，不向已有行写入任何字段。
+      const close = remaining.filter(index => {
+        const name = keys[index][0];
+        return name && current.length >= 10 && name.length === current.length
+          && current.startsWith(name.slice(0, 5)) && [...name].filter((c, j) => c !== current[j]).length === 1;
+      });
+      if (close.length === 1) remaining.splice(remaining.indexOf(close[0]), 1);
+      else return result;
+    }
+  }
+  for (let i = 0; i < existing.length; i++) if (!existing[i]) result[i] = remaining.shift() ?? -1;
+  return result.concat(remaining);
+}
+
 export class FormFiller {
+  private addedRows: Array<NonNullable<ReturnType<typeof trackAddedRow>>> = [];
+  remainingRows = 0;
+  remainingFields = 0;
   private previousValues = new Map<FormControl, { before: UndoValue; after: UndoValue }>();
   private currentFillId = Date.now();
   lastFillId = 0;
@@ -99,7 +143,7 @@ export class FormFiller {
   // 本地缺少对应教育资料时留给人工复核，不能让整页 AI 再从其他学历猜值。
   canAutoFillField(element: FormControl): boolean {
     const failure = this.failures.get(element);
-    return !failure || !EDUCATION_FIELD_TYPES.has(failure.fieldType as FieldType) || Boolean(failure.attemptedValue);
+    return !failure || (!failure.incompleteRange && (!EDUCATION_FIELD_TYPES.has(failure.fieldType as FieldType) || Boolean(failure.attemptedValue)));
   }
 
   markUnresolvedField(
@@ -155,26 +199,48 @@ export class FormFiller {
     return typeof resolved === 'string' && resolved.trim() ? resolved : entry.value;
   }
 
-  private rememberChange(element: FormControl, before: UndoValue, after: UndoValue): void {
-    if (before === after) return;
+  private beginChange() {
     if (!this.changeCount) {
       this.previousValues.clear();
+      this.addedRows.forEach(row => row.dispose());
+      this.addedRows = [];
+      this.remainingRows = 0;
       this.lastFillId = this.currentFillId;
     }
     this.changeCount++;
+  }
+
+  private rememberChange(element: FormControl, before: UndoValue, after: UndoValue): void {
+    if (before === after) return;
+    this.beginChange();
     const previous = this.previousValues.get(element);
     this.previousValues.set(element, { before: previous ? previous.before : before, after });
   }
 
   async undoLastFill(fillId = this.lastFillId): Promise<number> {
     // 同一页的其他 frame 可能只参与了更早的填写，不能一起撤销。
+    this.remainingFields = 0;
     if (fillId < this.lastFillId) return 0;
-    if (fillId !== this.lastFillId) this.previousValues.clear();
+    if (fillId !== this.lastFillId) {
+      this.previousValues.clear();
+      this.addedRows.forEach(row => row.dispose());
+      this.addedRows = [];
+      this.remainingRows = 0;
+    }
     this.lastFillId = 0;
     let restored = 0;
     for (const [element, { before, after }] of Array.from(this.previousValues.entries()).reverse()) {
       // 只撤销插件仍然保有的改动，不覆盖用户后续的手动修正或另选的文件。
       if (!element.isConnected || this.readUndoValue(element) !== after) continue;
+      if (element instanceof HTMLInputElement && before === '' && monthPair(element)) {
+        const pair = monthPair(element)!;
+        if (pair.every(input => this.previousValues.get(input)?.before === ''
+          && this.readUndoValue(input) === this.previousValues.get(input)?.after)) {
+          await clearPicker(element);
+          restored += pair.filter(input => !this.readUndoValue(input)).length;
+        }
+        continue;
+      }
       if (element instanceof HTMLInputElement && before === null && element.type === 'file') {
         if (element.files?.length !== 1) continue;
         element.value = '';
@@ -187,7 +253,9 @@ export class FormFiller {
         element.selectedIndex = before;
         this.triggerEvents(element);
       } else if (typeof before === 'string' && !(element instanceof HTMLSelectElement)) {
-        if (before && element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
+        if (!before && element instanceof HTMLInputElement && fusionSelection(element) !== undefined) {
+          await clearPicker(element);
+        } else if (before && element instanceof HTMLInputElement && element.getAttribute('role') === 'combobox') {
           await this.fillGenericCombobox(element, before);
         } else {
           this.fillInputField(element, before);
@@ -196,14 +264,20 @@ export class FormFiller {
       if (this.readUndoValue(element) !== before) continue;
       restored++;
     }
+    for (const row of this.addedRows.reverse()) {
+      if (row.gone() || row.remove() && await this.waitFor(row.gone, 500)) this.remainingRows--;
+    }
+    this.remainingFields = Array.from(this.previousValues).filter(([input, { before, after }]) =>
+      input.isConnected && before !== after && this.readUndoValue(input) === after).length;
     this.previousValues.clear();
+    this.addedRows = [];
     return restored;
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
   async prepareDynamicSections(profile: UserProfile): Promise<void> {
     for (const section of ['education', 'experience', 'projects'] as const) {
       const target = this.getDynamicSection(section, profile);
-      if (target) await this.ensureRows(section, target.module, target.names.length);
+      if (target) await this.ensureRows(section, target.module, target.names.length, 'internship' in target && target.internship);
     }
   }
 
@@ -271,23 +345,44 @@ export class FormFiller {
   ) {
     const rows = this.getRepeatedSectionIndexes(fields);
     const educationIndexes = this.getEducationIndexes(fields, rows, profile);
-    return fields.flatMap(field => {
+    const companies = fields.filter(field => field.fieldType === FieldType.COMPANY);
+    const order = companyOrder(companies.map(field => getLogicalControlValue(field.element)), profile.experience.map(job => job.company));
+    const jobs = new Map(companies.map((field, index) => [rows.get(field), order[index]]));
+    const plan = fields.flatMap(field => {
       const { element } = field;
       const type = field.fieldType as FieldType;
       if (!element.isConnected || getLogicalControlValue(element)) return [];
       const row = rows.get(field);
       const education = educationIndexes.get(field);
-      const experience = EXPERIENCE_FIELD_TYPES.has(type) ? row : undefined;
+      const experience = EXPERIENCE_FIELD_TYPES.has(type) ? jobs.get(row) ?? row : undefined;
       const project = PROJECT_FIELD_TYPES.has(type) ? row : undefined;
       if (experience !== undefined && experience >= profile.experience.length) return [];
       if (project !== undefined && project >= profile.projects.length) return [];
       const entry = learnedValues[this.getFieldSignature(element)];
-      const learnedRow = entry?.profilePath?.match(/^education\[(\d+)\]/);
-      const learned = learnedRow && Number(learnedRow[1]) !== education ? '' : this.getLearnedValue(entry, profile);
-      const value = education === -1 ? null
+      const learnedRow = entry?.profilePath?.match(/^(education|experience|projects)\[(\d+)\]/);
+      const rowIndex = learnedRow?.[1] === 'education' ? education
+        : learnedRow?.[1] === 'experience' ? experience : project;
+      const learned = learnedRow && Number(learnedRow[2]) !== rowIndex ? '' : this.getLearnedValue(entry, profile);
+      const value = education === -1 || experience === -1 ? null
         : learned || this.getValueForField(type, profile, education, experience, project);
-      return [{ element, fieldType: type, value, side: getDateRangeSide(element) }];
+      if (type === FieldType.GPA && /[／/].*满分/.test(element.getAttribute('placeholder') || '')
+        && !value?.includes('/')) return [];
+      return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false }];
     });
+    // 这些区间要求起止时间完整；禁止单填一端或自行推断“至今”。
+    if (typeof location !== 'undefined' && ['campus-talent.alibaba.com', 'jobs.bytedance.com'].includes(location.hostname)) {
+      for (const entry of plan) {
+        if (!entry.side) continue;
+        const pair = monthPair(entry.element) || Array.from(entry.element.closest(
+          '[data-form-field-id="start_end_time"], [data-form-field-name="start_end_time"], [data-form-field-i18n-name="起止时间"]',
+        )?.querySelectorAll<HTMLInputElement>('input:not([type="hidden"])') || []);
+        if (pair.length !== 2 || !pair.includes(entry.element as HTMLInputElement)) continue;
+        if (pair.every(input => plan.some(item => item.element === input && item.value))) continue;
+        entry.value = null;
+        entry.incompleteRange = true;
+      }
+    }
+    return plan;
   }
 
   async fillForm(
@@ -299,9 +394,30 @@ export class FormFiller {
     const plan = this.buildFillPlan(fields, profile, learnedValues);
     // 范围控件先填结束端，避免触发“开始时间不能晚于结束时间”校验。
     plan.sort((a, b) => Number(b.side === 'end') - Number(a.side === 'end'));
-    for (const { element, fieldType, value } of plan) {
+    const handled = new Set<FormControl>();
+    for (const { element, fieldType, value, incompleteRange } of plan) {
+      if (handled.has(element)) continue;
       if (skip?.has(element) || !element.isConnected || getLogicalControlValue(element)) continue;
       try {
+        if (incompleteRange) {
+          this.recordFailure(element, '', fieldType, '', true);
+          continue;
+        }
+        const pair = monthPair(element);
+        if (pair) {
+          const entries = pair.map(input => plan.find(item => item.element === input));
+          if (entries.every(entry => entry?.value && !skip?.has(entry.element))) {
+            pair.forEach(input => handled.add(input));
+            const values = entries.map(entry => entry!.value!.trim().slice(0, 7));
+            const ok = await setMonthRange(pair, values);
+            pair.forEach((input, i) => {
+              this.rememberChange(input, '', this.readUndoValue(input));
+              if (ok) this.recordSuccess(input);
+              else this.recordFailure(input, values[i], entries[i]!.fieldType);
+            });
+          } else this.recordFailure(element, value || '', fieldType);
+          continue;
+        }
         if (value && await this.fillField(element, value)) {
           this.recordSuccess(element);
         } else if (element instanceof HTMLInputElement && element.type === 'radio' && this.isRadioGroupSatisfied(element)) {
@@ -323,7 +439,10 @@ export class FormFiller {
   ): FillPreviewItem[] {
     return this.buildFillPlan(fields, profile, learnedValues).flatMap(({ element, fieldType, value }) => {
       if (!value) return [];
-      const label = FieldMatcher.extractIdentifiers(element).labelText
+      const label = [FieldType.PROJECT_DESCRIPTION, FieldType.DESCRIPTION, FieldType.PROJECT_START_DATE,
+        FieldType.PROJECT_END_DATE, FieldType.EDUCATION_START_DATE, FieldType.GRADUATION_DATE,
+        FieldType.START_DATE, FieldType.END_DATE].includes(fieldType) ? getChineseFieldLabel('', fieldType)
+        : FieldMatcher.extractIdentifiers(element).labelText
         || element.getAttribute('placeholder') || element.name || element.id || fieldType;
       return [{ fieldType, label, value: this.adaptValueForElement(element, value) }];
     });
@@ -334,6 +453,7 @@ export class FormFiller {
     attemptedValue: string,
     fieldType: string,
     labelOverride = '',
+    incompleteRange = false,
   ): void {
     const root = element.getRootNode() as Document | ShadowRoot;
     const label = labelOverride
@@ -350,6 +470,7 @@ export class FormFiller {
       fieldType,
       label: getChineseFieldLabel(label || fieldType, fieldType),
       attemptedValue,
+      incompleteRange,
     });
   }
 
@@ -362,6 +483,10 @@ export class FormFiller {
   }
 
   private countRows(module: HTMLElement, section: RepeatedSection): number {
+    return this.rowAnchors(module, section).length;
+  }
+
+  private rowAnchors(module: HTMLElement, section: RepeatedSection) {
     const anchor = {
       education: FieldType.SCHOOL,
       experience: FieldType.COMPANY,
@@ -369,16 +494,30 @@ export class FormFiller {
     }[section];
     return Array.from(module.querySelectorAll<FormControl>(
       'input:not([type="hidden"]), textarea, select',
-    )).filter(element => element.getClientRects().length && this.getMatchedFieldType(element) === anchor).length;
+    )).filter(element => element.getClientRects().length && this.getMatchedFieldType(element) === anchor);
   }
 
-  private findAddButton(module: HTMLElement) {
-    return Array.from(module.querySelectorAll('button')).find(button => {
-      const text = button.textContent?.trim() || '';
-      return /^(?:[+＋]\s*)?(?:添加|新增|add\b|new\b)/i.test(text)
-        && !/删除|移除|remove|delete|提交|submit/i.test(text)
-        && (!button.form || button.type === 'button')
-        && button.getClientRects().length && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
+  private findAddButton(module: HTMLElement, section: RepeatedSection) {
+    return addControls(module).find(button => {
+      const text = button.textContent?.replace(/^[\s\uE000-\uF8FF]+/, '').trim() || '';
+      const target = {
+        education: /^(?:教育(?:背景|经历|情况|信息)?|学历(?:信息|经历)?|学校)$/,
+        experience: /^(?:实习|工作|工作\/实习)(?:经历|经验|信息)?$/,
+        projects: /^项目(?:经历|经验|信息)?$/,
+      }[section];
+      const combined = section === 'experience' && /^添加更多项目经历$/.test(text)
+        && /公司或组织名称/.test(module.textContent || '') && /工作描述/.test(module.textContent || '');
+      const label = text.replace(/^[+＋]\s*/, '');
+      const action = label.match(/^(?:添加|新增)\s*(?:更多)?(.*)$/);
+      const safeLabel = action ? !action[1] || target.test(action[1]) || combined
+        : /^(?:add|new)(?:\s+(?:another|more))?(?:\s+(?:entry|row))?$/i.test(label)
+          || /^(?:add|new)(?:\s+another)?\s+(?:education|experience|project)$/i.test(label)
+            && label.toLowerCase().endsWith(section === 'projects' ? 'project' : section);
+      return safeLabel
+        && !button.closest('a[href], button[type="submit"], button[type="reset"]')
+        && !button.matches('input, [disabled], :disabled')
+        && (!(button instanceof HTMLButtonElement) || !button.form || button.type === 'button')
+        && button.getClientRects().length && button.getAttribute('aria-disabled') !== 'true';
     });
   }
 
@@ -390,10 +529,23 @@ export class FormFiller {
 
   private getDynamicSection(section: RepeatedSection, profile: UserProfile) {
     if (!profile[section].length) return;
-    const module = findSectionModule(section);
+    const internship = section === 'experience' && profile.experience.every(entry => /实习|\bintern\b/i.test(entry.position));
+    const module = findSectionModule(section, internship);
     if (!module) return;
-    if (section === 'experience') return { module, names: profile.experience.map(item => item.company) };
+    if (section === 'experience') {
+      const names = profile.experience.map(item => item.company);
+      const existing = this.rowAnchors(module, section).map(getLogicalControlValue);
+      const order = companyOrder(existing, names);
+      return { module, names: order.map(index => names[index] || ''), internship };
+    }
     if (section === 'projects') return { module, names: profile.projects.map(item => item.name) };
+    // “当前教育经历”独立于可添加的先前教育，不能再为当前学历添加一行。
+    if (/先前教育经历/.test(module.textContent || '') && !/当前教育经历/.test(module.textContent || '')) {
+      const parent = module.closest('form') || document.body;
+      if (/当前教育经历/.test(parent.textContent || '')) {
+        return { module, names: profile.education.slice(1).map(item => item.school) };
+      }
+    }
     const hint = this.getEnclosingEducationLevel(module);
     const names = profile.education.filter(item => !hint || this.educationLevel(item) === hint).map(item => item.school);
     return names.length ? { module, names } : undefined;
@@ -412,7 +564,7 @@ export class FormFiller {
       const { module, names } = target;
       const none = section === 'experience' && this.findNoExperienceCheckbox(module);
       if (none) additions.push('取消勾选“无实习或工作经历”');
-      if (!none && !this.findAddButton(module)) continue;
+      if (!none && !this.findAddButton(module, section)) continue;
       for (const name of names.slice(this.countRows(module, section))) {
         additions.push(name ? label + ' · ' + name : label);
       }
@@ -420,7 +572,7 @@ export class FormFiller {
     return additions;
   }
 
-  private async ensureRows(section: RepeatedSection, initialModule: HTMLElement, target: number): Promise<void> {
+  private async ensureRows(section: RepeatedSection, initialModule: HTMLElement, target: number, internship = false): Promise<void> {
     let module: HTMLElement | undefined = initialModule;
     if (section === 'experience') {
       const none = this.findNoExperienceCheckbox(module);
@@ -429,7 +581,7 @@ export class FormFiller {
         none.click();
         await this.waitFor(() => !none.checked && none.getAttribute('aria-checked') !== 'true', 600);
         this.rememberChange(none, checked, none.checked);
-        module = findSectionModule(section);
+        module = findSectionModule(section, internship);
         if (!module) return;
       }
     }
@@ -437,16 +589,21 @@ export class FormFiller {
     for (let attempt = 0; attempt < target; attempt++) {
       const before = this.countRows(module, section);
       if (before >= target) break;
-      const add = this.findAddButton(module);
+      const add = this.findAddButton(module, section);
       if (!add) break;
+      const oldInputs = rowInputs(module);
       add.click();
       // 等待真实行数增加。按钮未生效时停止，避免重试制造大量空行。
       const advanced = await this.waitFor(() => {
-        const current = module?.isConnected ? module : findSectionModule(section);
+        const current = module?.isConnected ? module : findSectionModule(section, internship);
         return Boolean(current && this.countRows(current, section) > before);
       }, 1200);
       if (!advanced) break;
-      module = findSectionModule(section);
+      this.beginChange();
+      this.remainingRows++;
+      const row = trackAddedRow(module, oldInputs);
+      if (row) this.addedRows.push(row);
+      module = findSectionModule(section, internship);
       if (!module) break;
     }
   }
@@ -543,6 +700,12 @@ export class FormFiller {
     for (const [key, group] of ordered) {
       const scope = typeof key === 'number' ? 'rows' : key.fieldType;
       const taken = used.get(scope) ?? new Set<number>();
+      // 已有学校但无法把成绩归到其中一行时，不能按资料顺序猜测。
+      if (typeof key !== 'number' && (key.fieldType === FieldType.GPA || key.fieldType === FieldType.RANKING)
+        && (fields.some(item => item.fieldType === FieldType.SCHOOL) || records.length > 1)) {
+        indexes.set(key, -1);
+        continue;
+      }
       const matches = records.filter(({ school, level }) => (!group.school || group.school === school) && (
         !group.levels.size || (group.levels.size === 1 && level !== null && group.levels.has(level))
       ));
@@ -608,9 +771,25 @@ export class FormFiller {
       // 单独的最高学历等字段仍按自己的出现次序匹配。
       if (anchor === FieldType.SCHOOL && !anchors.length) continue;
 
+      // 同一行可能有多层网格。优先按最近的唯一学校、公司或项目名归组，
+      // 不能因说明文字太长或日期内有“至今”复选框而另开一行。
       const controls = members.map(field => field.element);
       const identities = new Map(members.map(field => [field.element, field.fieldType]));
-      const blocks = members.map(field => findLogicalFormBlock(field.element, controls, identities));
+      const blocks = members.map(field => {
+        if (!anchors.length) return findLogicalFormBlock(field.element, controls, identities);
+        let parent = field.element.parentElement;
+        for (let depth = 0; parent && parent !== document.body && depth < 10; depth++, parent = parent.parentElement) {
+          const matches = anchors.filter(item => parent?.contains(item.element));
+          if (matches.length > 1) break;
+          if (parent.matches('section, fieldset, [role="group"]') && !matches.length) break;
+          if (matches.length === 1) {
+            if (field.fieldType !== anchor && members.some(other => other !== field
+              && other.fieldType === field.fieldType && parent?.contains(other.element))) break;
+            return matches[0].element;
+          }
+        }
+        return findLogicalFormBlock(field.element, controls, identities);
+      });
       const blockIndexes = new Map<HTMLElement, number>();
       const anchorBlocks = new Set(blocks.filter((_, index) => members[index].fieldType === anchor));
       const hasWholeRows = blocks.some((block, index) => members[index].fieldType !== anchor && anchorBlocks.has(block));
@@ -696,6 +875,9 @@ export class FormFiller {
 
       case FieldType.ACADEMIC_DEGREE:
         return education?.academicDegree || null;
+
+      case FieldType.RANKING:
+        return education?.ranking || null;
 
       case FieldType.GPA:
         return education?.gpa || null;
@@ -811,6 +993,13 @@ export class FormFiller {
     const adaptedValue = this.adaptValueForElement(element, value);
     if (element instanceof HTMLInputElement && ['radio', 'checkbox'].includes(element.type)) {
       return this.fillChoiceField(element, adaptedValue);
+    }
+    if (element instanceof HTMLInputElement && element.closest('.next-number-picker')) {
+      element.focus();
+      this.setComboboxSearchValue(element, adaptedValue);
+      element.blur();
+      await this.wait(60);
+      return element.value.replace(/\s/g, '') === adaptedValue;
     }
     if (element.getAttribute('role') === 'combobox'
       || element.closest('.ant-picker, .el-date-editor, .arco-picker, .semi-datepicker, [data-picker]')) {
@@ -978,7 +1167,7 @@ export class FormFiller {
       await this.waitFor(() => {
         candidates = this.collectDropdownCandidates(element, visibleBeforeOpen);
         return Boolean(this.findDropdownCandidate(value, candidates));
-      }, 550);
+      }, element.closest('.next-select, .next-combobox') ? 1600 : 550);
       target = this.findDropdownCandidate(value, candidates);
     }
 
@@ -986,6 +1175,7 @@ export class FormFiller {
       target = await this.findVirtualizedDropdownCandidate(element, visibleBeforeOpen, value);
     }
     if (!target) {
+      if (fusionSelection(element) !== undefined && element.value === value) this.setComboboxSearchValue(element, '');
       this.closeDropdown(element);
       return false;
     }
@@ -1024,7 +1214,7 @@ export class FormFiller {
       '.ant-select-dropdown:not(.ant-select-dropdown-hidden)',
       '.ant-cascader-menus', '.el-select-dropdown', '.el-cascader__dropdown',
       '.MuiAutocomplete-popper', '.react-select__menu', '.semi-select-dropdown',
-      '.arco-select-popup', '.arco-cascader-popup',
+      '.arco-select-popup', '.next-select-menu', '.next-combobox-menu', '.arco-cascader-popup',
     ].join(',');
     const popups = Array.from(root.querySelectorAll<HTMLElement>(popupSelector))
       .filter(popup => this.isElementVisible(popup));
@@ -1050,7 +1240,7 @@ export class FormFiller {
       '.ud__select__list__item', '.ant-select-item-option',
       '.ant-cascader-menu-item', '.el-select-dropdown__item', '.el-cascader-node',
       '.MuiAutocomplete-option', '.react-select__option', '.semi-select-option',
-      '.arco-select-option', '.arco-cascader-option',
+      '.arco-select-option', '.arco-cascader-option', '.next-select-menu .next-menu-item',
     ].join(','))).filter(option => (
       this.isElementVisible(option)
       && option.getAttribute('aria-disabled') !== 'true'
@@ -1064,7 +1254,7 @@ export class FormFiller {
       '.ud__select__list__item', '.ant-select-item-option',
       '.ant-cascader-menu-item', '.el-select-dropdown__item', '.el-cascader-node',
       '.MuiAutocomplete-option', '.react-select__option', '.semi-select-option',
-      '.arco-select-option', '.arco-cascader-option',
+      '.arco-select-option', '.arco-cascader-option', '.next-select-menu .next-menu-item',
     ].join(',');
     return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(option => (
       this.isElementVisible(option)
@@ -1102,7 +1292,8 @@ export class FormFiller {
     if (trigger.closest('.ant-picker, .el-date-editor, .arco-picker, .semi-datepicker, [data-picker]')) {
       return false;
     }
-    return ['list', 'both'].includes(element.getAttribute('aria-autocomplete') || '')
+    return Boolean(element.closest('.next-select, .next-combobox'))
+      || ['list', 'both'].includes(element.getAttribute('aria-autocomplete') || '')
       || Boolean(trigger.closest(
         '.ant-select-show-search, .el-select, .MuiAutocomplete-root, .react-select__control, .semi-select, .arco-select'
       ));
@@ -1189,6 +1380,8 @@ export class FormFiller {
   }
 
   private readComboboxDisplayValue(element: HTMLInputElement, trigger: HTMLElement): string {
+    const selected = fusionSelection(element);
+    if (selected !== undefined) return selected;
     const container = trigger.closest<HTMLElement>(
       '[data-form-field-id], [data-form-field-name], [data-form-field-i18n-name], .ud__select, .ant-select, .el-select, .MuiAutocomplete-root, .react-select__control, .semi-select, .arco-select, [class*="cascader" i]'
     ) || trigger;

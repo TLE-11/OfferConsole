@@ -15,6 +15,7 @@ const FIELD_TYPE_LABELS: Record<string, string> = {
   degree: '学历层次',
   academicDegree: '学位',
   gpa: 'GPA / 成绩',
+  ranking: '成绩排名',
   selfEvaluation: '自我评价',
   educationStartDate: '入学时间',
   graduationDate: '毕业时间',

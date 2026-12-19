@@ -150,7 +150,7 @@ function App() {
           + (preview.data.additions.length ? `\n\n确认后还会尝试展开并填写\n${preview.data.additions.join('\n')}` : '')
           + (selectedResume && preview.data.hasResumeInput
             ? `\n\n将选择简历 ${selectedResume.fileName}，网站可能立即上传文件。` : '\n\n本次不自动选择附件。')
-          + '\n\n确认填写吗？撤销只恢复页面字段，无法撤回已上传的文件或删除新增行。'
+          + '\n\n确认填写吗？撤销会尝试恢复字段和移除本次新增的未修改行，无法撤回已上传的文件。'
         );
         if (!confirmed) return;
       }
@@ -229,9 +229,12 @@ function App() {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab.id) throw new Error('没有可用的当前页面');
-      const response = await sendMessageToActiveTab<{ count: number }>(tab.id, { type: 'UNDO_LAST_FILL' });
+      const response = await sendMessageToActiveTab<{ count: number; remainingRows?: number; remainingFields?: number }>(tab.id, { type: 'UNDO_LAST_FILL' });
       if (!response.success) throw new Error(response.error || '撤销失败');
-      alert(response.data?.count ? `已恢复 ${response.data.count} 个字段` : '没有可撤销的填写');
+      const data = response.data;
+      const restored = data?.count ? '已恢复 ' + data.count + ' 个字段' : '没有可恢复的字段';
+      const fields = data?.remainingFields ? '，还有 ' + data.remainingFields + ' 个字段未恢复，请核对' : '';
+      alert(restored + fields + (data?.remainingRows ? '，还有 ' + data.remainingRows + ' 条新增经历，请手动核对' : ''));
     } catch (error) {
       alert(error instanceof Error ? error.message : '撤销失败');
     } finally {
@@ -409,7 +412,9 @@ function App() {
       }
       if (message.type === 'DETECT_FIELDS' || message.type === 'UNDO_LAST_FILL') {
         const count = successes.reduce((total, item) => total + Number(item.response.data?.count || 0), 0);
-        return { success: true, data: { count } as T };
+        const remainingRows = successes.reduce((sum, item) => sum + (item.response.data?.remainingRows || 0), 0);
+        const remainingFields = successes.reduce((sum, item) => sum + (item.response.data?.remainingFields || 0), 0);
+        return { success: true, data: { count, remainingRows, remainingFields } as T };
       }
       if (message.type === 'PREVIEW_FILL') {
         // 一个页面可能有多个 iframe，只有整页唯一可选的简历框才允许写入。
@@ -437,7 +442,7 @@ function App() {
     const isDisconnected = () => !response.success
       && /Receiving end does not exist|Could not establish connection/i.test(response.error || '');
 
-    if (isDisconnected()) {
+    if (isDisconnected() && (message.type === 'PREVIEW_FILL' || message.type === 'DETECT_FIELDS')) {
       activeSession.ready = false;
       activeSession.frameIds = undefined;
       activeSession.fillFrameIds = undefined;
