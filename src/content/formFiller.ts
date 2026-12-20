@@ -1,3 +1,4 @@
+import { captureAliEducation } from './aliEducationUndo';
 import { rowInputs, trackAddedRow } from './addedRows';
 import { campusPair, fillCampusPeriod, isPresent, normalizedPeriod, presentCheckbox } from './campusDates';
 import { monthPair, clearPicker, ongoingMonthVisible } from './monthRange';
@@ -110,6 +111,7 @@ export function companyOrder(existing: string[], companies: string[]): number[] 
 }
 
 export class FormFiller {
+  private blankEducation?: ReturnType<typeof captureAliEducation>;
   private addedRows: Array<NonNullable<ReturnType<typeof trackAddedRow>>> = [];
   remainingRows = 0;
   remainingFields = 0;
@@ -228,6 +230,8 @@ export class FormFiller {
       this.addedRows = [];
       this.remainingRows = 0;
     }
+    const placeholder = this.blankEducation;
+    this.blankEducation = undefined;
     this.lastFillId = 0;
     const restored = new Set<FormControl>();
     const unchanged = (input: FormControl) => {
@@ -308,6 +312,18 @@ export class FormFiller {
         owned.forEach(input => restored.add(input));
       }
     }
+    if (placeholder) {
+      try {
+        const { degree } = placeholder;
+        if (!this.remainingRows && this.previousValues.get(degree)?.before === '' && unchanged(degree)) {
+          const result = await placeholder.restore(unchanged);
+          if (result === 'restored') restored.add(degree);
+          if (result === 'extra') this.remainingRows++;
+        }
+      } finally {
+        placeholder.dispose();
+      }
+    }
     // 受控表单有时会在下一次渲染时把清空的值写回来，按最终可见结果计数。
     if (this.previousValues.size) await this.wait(100);
     this.remainingFields = 0;
@@ -323,6 +339,11 @@ export class FormFiller {
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
   async prepareDynamicSections(profile: UserProfile): Promise<void> {
+    const placeholder = profile.education.length && captureAliEducation();
+    if (placeholder) {
+      this.blankEducation?.dispose();
+      this.blankEducation = placeholder;
+    }
     for (const section of ['education', 'experience', 'projects'] as const) {
       const target = this.getDynamicSection(section, profile);
       if (target) await this.ensureRows(section, target.module, target.names.length, 'internship' in target && target.internship);
