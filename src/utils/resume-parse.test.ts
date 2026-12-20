@@ -190,3 +190,20 @@ test('无章节标题的简历回退到全文扫描', () => {
   assert.equal(parsed.experience?.[0].position, '后端工程师');
   assert.equal(parsed.experience?.[0].endDate, '至今');
 });
+
+test('年月直接连至今，不能吞掉“至”或猜测结束月份', () => {
+  for (const date of ['2026年3月至今', '2026-03至今', '2026.03 — 至今']) {
+    const parsed = NLPHelper.extractDateRange('甲公司 ' + date);
+    assert.deepEqual(parsed, { startDate: '2026-03', endDate: '至今', rest: '甲公司' });
+  }
+});
+
+test('JSON 导入保留 ISO 年月、明确的至今和独立起止字段', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  const parsed = parseResumeJSON(JSON.stringify({ basic: { name: '张明' },
+    experience: [{ company: '甲', date: '2025-09 - 2026-02' }, { company: '乙', date: '2026-03至今' }],
+    projects: [{ name: '项目甲', startDate: '2024-11', endDate: '2025-02' }, { name: '项目乙', date: '2025-04' }],
+  }));
+  assert.deepEqual([...parsed.experience!, ...parsed.projects!].map(item => [item.startDate, item.endDate]),
+    [['2025-09', '2026-02'], ['2026-03', '至今'], ['2024-11', '2025-02'], ['2025-04', '']]);
+});

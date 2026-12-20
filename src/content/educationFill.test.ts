@@ -401,3 +401,73 @@ test('不能撤掉用户后来编辑的新增行，也不能删同模块旧行',
     else Reflect.deleteProperty(globalThis, 'location');
   }
 });
+
+test('网申月份兼容多种格式，只接受明确的至今、完整且有效的日期', async () => {
+  const { normalizedPeriod } = await import('./campusDates.ts');
+  assert.deepEqual(normalizedPeriod('2024年9月', '2026.6'), ['2024-09', '2026-06']);
+  assert.deepEqual(normalizedPeriod('2026/3', 'present'), ['2026-03', '至今']);
+  assert.deepEqual(normalizedPeriod('2026-03', '至今'), ['2026-03', '至今']);
+  for (const invalid of ['', '待确认', '2026', '2026-13', '2026-02-30', '2024-09']) {
+    assert.equal(normalizedPeriod('2025-01', invalid), undefined);
+  }
+});
+
+test('既有日期不能被覆盖，也不能勾选不同经历或声明的复选框', async () => {
+  const { presentCheckbox, fillCampusPeriod } = await import('./campusDates.ts');
+  const box = (textContent: string) => ({ closest: () => ({ textContent }), click: () => assert.fail() });
+  const current = box('至今');
+  const options = [box('同意声明'), current];
+  let starts = 1;
+  const parentElement = {
+    contains: () => true,
+    querySelectorAll: (s: string) => s.includes('placeholder') ? Array(starts) : options,
+  };
+  const pair = ['2025-03', ''].map(value => ({ value, parentElement, isConnected: true })) as unknown as HTMLInputElement[];
+  assert.equal(presentCheckbox(pair), current);
+  assert.equal(await fillCampusPeriod(pair, ['2026-03', '至今'], current as unknown as HTMLInputElement), false);
+  starts++;
+  assert.equal(presentCheckbox(pair), undefined);
+  starts--;
+  options.push(box('至今'));
+  assert.equal(presentCheckbox(pair), undefined);
+});
+
+test('阿里撤销只接受新增经历的完整提示，拒绝不可逆删除和提交按钮', async () => {
+  const { removalConfirmation } = await import('./addedRows.ts');
+  const buttons = ['确定', '取消'].map(textContent => ({
+    textContent, type: 'button', disabled: false, closest: () => null, getClientRects: () => [1],
+  }));
+  const dialog = (text: string) => ({ textContent: text + ' 确定 取消', querySelectorAll: () => buttons }) as unknown as HTMLElement;
+  assert.equal(removalConfirmation(dialog('确认要删除本项吗？')), buttons[0]);
+  assert.equal(removalConfirmation(dialog('确认永久删除简历？')), undefined);
+  buttons[0].type = 'submit';
+  assert.equal(removalConfirmation(dialog('确认要删除本项吗？')), undefined);
+});
+
+test('至今只在月历关闭后按主表单的两端和本行复选框核验', async () => {
+  const { ongoingMonthVisible } = await import('./monthRange.ts');
+  const originalQuery = document.querySelectorAll;
+  const style = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+  const pair = ['2026-03', ''].map(value => ({ value, isConnected: true, getAttribute: () => null })) as HTMLInputElement[];
+  const box = { checked: true, isConnected: true } as HTMLInputElement;
+  const matches = () => ongoingMonthVisible(pair, box, '2026-03');
+  try {
+    const panel = { matches: () => false, contains: () => true, querySelectorAll: (s: string) =>
+      s === 'table' ? [{}, {}] : [{ textContent: '确定', getClientRects: () => [1] }] };
+    const editor = { parentElement: panel, getClientRects: () => [1] };
+    Object.assign(globalThis, { getComputedStyle: () => ({ visibility: 'visible' }) });
+    Object.assign(document, { querySelectorAll: () => [editor, editor] });
+    assert.equal(matches(), false);
+    Object.assign(document, { querySelectorAll: () => [] });
+    assert.equal(matches(), true);
+    pair[1].value = '2026-06';
+    assert.equal(matches(), false);
+    pair[1].value = '';
+    box.checked = false;
+    assert.equal(matches(), false);
+  } finally {
+    Object.assign(document, { querySelectorAll: originalQuery });
+    if (style) Object.defineProperty(globalThis, 'getComputedStyle', style);
+    else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+  }
+});

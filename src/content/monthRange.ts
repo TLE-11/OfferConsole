@@ -40,18 +40,29 @@ function monthValue(input: HTMLInputElement): string {
   return input.value.trim().replace(/[年/.]/g, '-').replace(/月$/, '');
 }
 
-export async function setMonthRange(pair: HTMLInputElement[], values: string[]): Promise<boolean> {
-  if (pair.length !== 2 || values.length !== 2 || pair.some(input => input.disabled || input.value)
-    || values.some(v => !/^(19|20)\d{2}-(0[1-9]|1[0-2])$/.test(v)) || values[0] > values[1]) return false;
+export function ongoingMonthVisible(pair: HTMLInputElement[], box: HTMLInputElement, start: string) {
+  return pair.length === 2 && box.isConnected && box.checked && !box.disabled && !calendar()
+    && pair.every(input => input.isConnected && input.getAttribute('aria-invalid') !== 'true')
+    && monthValue(pair[0]) === start && !pair[1].value;
+}
+
+export async function setMonthRange(pair: HTMLInputElement[], values: string[], ongoing?: HTMLInputElement): Promise<boolean> {
+  // 只有本行明确勾选了“至今”才允许只选择左侧月份。不能用今天代替结束日期。
+  const months = ongoing ? values.slice(0, 1) : values;
+  const stillCurrent = () => !ongoing || (ongoing.checked && ongoing.isConnected && !ongoing.disabled);
+  if (pair.length !== 2 || values.length !== 2 || !stillCurrent() || pair.some(input => input.disabled || input.value)
+    || months.some(v => !/^(19|20)\d{2}-(0[1-9]|1[0-2])$/.test(v)) || (ongoing ? values[1] !== '至今' : values[0] > values[1])) return false;
+  const matches = (input: HTMLInputElement, i: number) =>
+    input.isConnected && monthValue(input) === (months[i] || '');
   // 上一次确认后弹层有退出动画，不能把它当作下一行的日历。
   if (!await until(() => !calendar())) return false;
   const opener = pair[0];
   opener.click();
   const panel = await until(calendar);
-  const committed = () => pair.every((input, i) => input.isConnected && monthValue(input) === values[i]);
+  const committed = () => stillCurrent() && pair.every(matches);
   try {
     if (!panel) return false;
-    for (const [index, value] of values.entries()) {
+    for (const [index, value] of months.entries()) {
       const [year, month] = value.split('-').map(Number);
       const buttons = () => Array.from(panel.root.querySelectorAll('button'))
         .filter(b => /^\d{4}$/.test(b.textContent?.trim() || '') && visible(b));
@@ -74,11 +85,19 @@ export async function setMonthRange(pair: HTMLInputElement[], values: string[]):
       (choice.firstElementChild as HTMLElement || choice).click();
       if (!await until(() => monthValue(panel.editors[index]) === value || committed())) return false;
     }
+    // “至今”由单独复选框表示，网站禁用双月历的确定按钮。关闭后再核对主表单。
+    if (ongoing && panel.button.disabled && committed() && panel.editors.every(matches)) {
+      panel.editors[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      opener.blur();
+      ongoing.focus({ preventScroll: true });
+      await delay(100);
+      return ongoingMonthVisible(pair, ongoing, months[0]);
+    }
     // 输入框在确认前就会回显。仍需完成当前弹层的确认，否则会挡住下一行。
     const ready = await until(() => !visible(panel.button) || (!panel.button.disabled
       && panel.button.getAttribute('aria-disabled') !== 'true'
-      && panel.editors.every((input, i) => input.isConnected && monthValue(input) === values[i])));
-    if (!ready) return false;
+      && stillCurrent() && panel.editors.every(matches)));
+    if (!ready || !stillCurrent()) return false;
     if (panel.button.isConnected && visible(panel.button)) panel.button.click();
     return await until(() => !calendar() && committed());
   } finally {
@@ -90,7 +109,8 @@ export async function setMonthRange(pair: HTMLInputElement[], values: string[]):
 }
 
 export async function clearPicker(input: HTMLInputElement): Promise<boolean> {
-  const picker = input.closest<HTMLElement>('.next-select, .next-combobox, .next-range-picker, .next-range-picker2, .next-date-picker, [class*="range-picker"]');
+  const picker = input.closest<HTMLElement>('.next-select, .next-combobox, .next-range-picker, .next-range-picker2, .next-date-picker')
+    || input.closest<HTMLElement>('[class*="range-picker"]');
   if (!picker) return false;
   picker.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
   await delay(50);

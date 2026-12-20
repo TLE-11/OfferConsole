@@ -1,5 +1,6 @@
 import { rowInputs, trackAddedRow } from './addedRows';
-import { monthPair, setMonthRange, clearPicker } from './monthRange';
+import { campusPair, fillCampusPeriod, isPresent, normalizedPeriod, presentCheckbox } from './campusDates';
+import { monthPair, clearPicker, ongoingMonthVisible } from './monthRange';
 import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
 import { canSelectResume, resumeMimeType } from './resumeUpload';
@@ -228,8 +229,31 @@ export class FormFiller {
       this.remainingRows = 0;
     }
     this.lastFillId = 0;
-    let restored = 0;
+    const restored = new Set<FormControl>();
+    const unchanged = (input: FormControl) => {
+      const change = this.previousValues.get(input);
+      return !!change && this.readUndoValue(input) === change.after;
+    };
+    // 起始月与“至今”由不同控件承载。曾被手改任一端时整对保留。
+    const handledDates = new Set<FormControl>();
     for (const [element, { before, after }] of Array.from(this.previousValues.entries()).reverse()) {
+      if (handledDates.has(element)) continue;
+      if (element instanceof HTMLInputElement && before === '' && element.isConnected) {
+        const pair = campusPair(element);
+        const box = pair && pair[0] === element && presentCheckbox(pair);
+        if (pair && box && this.previousValues.get(box)?.before === false) {
+          handledDates.add(box);
+          if (!unchanged(element) || !unchanged(box) || !box.checked || pair[1].value) continue;
+          box.click();
+          await this.wait(80);
+          if (!box.checked) restored.add(box);
+          if (unchanged(element) && !box.checked && !pair[1].value && monthPair(element)) {
+            await clearPicker(element);
+          }
+          if (!this.readUndoValue(element)) restored.add(element);
+          continue;
+        }
+      }
       // 只撤销插件仍然保有的改动，不覆盖用户后续的手动修正或另选的文件。
       if (!element.isConnected || this.readUndoValue(element) !== after) continue;
       if (element instanceof HTMLInputElement && before === '' && monthPair(element)) {
@@ -237,7 +261,7 @@ export class FormFiller {
         if (pair.every(input => this.previousValues.get(input)?.before === ''
           && this.readUndoValue(input) === this.previousValues.get(input)?.after)) {
           await clearPicker(element);
-          restored += pair.filter(input => !this.readUndoValue(input)).length;
+          for (const input of pair) if (this.previousValues.has(input) && !this.readUndoValue(input)) restored.add(input);
         }
         continue;
       }
@@ -247,8 +271,11 @@ export class FormFiller {
         element.dispatchEvent(new Event('input', { bubbles: true }));
         element.dispatchEvent(new Event('change', { bubbles: true }));
       } else if (element instanceof HTMLInputElement && typeof before === 'boolean') {
-        element.checked = before;
-        this.triggerEvents(element);
+        if (element.type === 'checkbox') element.click();
+        else {
+          element.checked = before;
+          this.triggerEvents(element);
+        }
       } else if (element instanceof HTMLSelectElement && typeof before === 'number') {
         element.selectedIndex = before;
         this.triggerEvents(element);
@@ -262,16 +289,37 @@ export class FormFiller {
         }
       }
       if (this.readUndoValue(element) !== before) continue;
-      restored++;
+      restored.add(element);
     }
     for (const row of this.addedRows.reverse()) {
-      if (row.gone() || row.remove() && await this.waitFor(row.gone, 500)) this.remainingRows--;
+      if (row.gone()) {
+        row.dispose();
+        continue;
+      }
+      const owned = row.inputs.filter(input => this.previousValues.has(input) && unchanged(input));
+      try {
+        if (!row.remove(unchanged)) continue;
+        await row.confirmRemoval(unchanged);
+      } finally {
+        row.dispose();
+      }
+      if (await this.waitFor(row.gone, 800)) {
+        this.remainingRows--;
+        owned.forEach(input => restored.add(input));
+      }
     }
-    this.remainingFields = Array.from(this.previousValues).filter(([input, { before, after }]) =>
-      input.isConnected && before !== after && this.readUndoValue(input) === after).length;
+    // 受控表单有时会在下一次渲染时把清空的值写回来，按最终可见结果计数。
+    if (this.previousValues.size) await this.wait(100);
+    this.remainingFields = 0;
+    for (const [input, { before, after }] of this.previousValues) {
+      if (!input.isConnected) continue;
+      const value = this.readUndoValue(input);
+      if (value !== before) restored.delete(input);
+      if (before !== after && value === after) this.remainingFields++;
+    }
     this.previousValues.clear();
     this.addedRows = [];
-    return restored;
+    return restored.size;
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
   async prepareDynamicSections(profile: UserProfile): Promise<void> {
@@ -369,18 +417,18 @@ export class FormFiller {
         && !value?.includes('/')) return [];
       return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false }];
     });
-    // 这些区间要求起止时间完整；禁止单填一端或自行推断“至今”。
-    if (typeof location !== 'undefined' && ['campus-talent.alibaba.com', 'jobs.bytedance.com'].includes(location.hostname)) {
-      for (const entry of plan) {
-        if (!entry.side) continue;
-        const pair = monthPair(entry.element) || Array.from(entry.element.closest(
-          '[data-form-field-id="start_end_time"], [data-form-field-name="start_end_time"], [data-form-field-i18n-name="起止时间"]',
-        )?.querySelectorAll<HTMLInputElement>('input:not([type="hidden"])') || []);
-        if (pair.length !== 2 || !pair.includes(entry.element as HTMLInputElement)) continue;
-        if (pair.every(input => plan.some(item => item.element === input && item.value))) continue;
-        entry.value = null;
-        entry.incompleteRange = true;
+    // 日期必须来自同一行。已填一端的受控区间不能通过覆盖两端来补齐。
+    for (const entry of plan) {
+      const pair = campusPair(entry.element);
+      if (!pair) continue;
+      const [start, end] = pair.map(input => plan.find(item => item.element === input));
+      const period = normalizedPeriod(start?.value || '', end?.value || '');
+      if (period && start && end) {
+        [start.value, end.value] = period;
+        continue;
       }
+      entry.value = null;
+      entry.incompleteRange = true;
     }
     return plan;
   }
@@ -395,6 +443,7 @@ export class FormFiller {
     // 范围控件先填结束端，避免触发“开始时间不能晚于结束时间”校验。
     plan.sort((a, b) => Number(b.side === 'end') - Number(a.side === 'end'));
     const handled = new Set<FormControl>();
+    const pendingMonths: Array<{ pair: HTMLInputElement[]; box: HTMLInputElement; start: string }> = [];
     for (const { element, fieldType, value, incompleteRange } of plan) {
       if (handled.has(element)) continue;
       if (skip?.has(element) || !element.isConnected || getLogicalControlValue(element)) continue;
@@ -403,18 +452,30 @@ export class FormFiller {
           this.recordFailure(element, '', fieldType, '', true);
           continue;
         }
-        const pair = monthPair(element);
+        const pair = campusPair(element);
         if (pair) {
           const entries = pair.map(input => plan.find(item => item.element === input));
-          if (entries.every(entry => entry?.value && !skip?.has(entry.element))) {
+          if (entries.every(entry => entry?.value && !skip?.has(entry.element))
+            && pair.every(input => !input.value && !input.disabled && input.isConnected)) {
             pair.forEach(input => handled.add(input));
-            const values = entries.map(entry => entry!.value!.trim().slice(0, 7));
-            const ok = await setMonthRange(pair, values);
-            pair.forEach((input, i) => {
-              this.rememberChange(input, '', this.readUndoValue(input));
-              if (ok) this.recordSuccess(input);
-              else this.recordFailure(input, values[i], entries[i]!.fieldType);
-            });
+            const values = entries.map(entry => entry!.value!);
+            const box = isPresent(values[1]) && location.hostname !== 'jobs.bytedance.com'
+              ? presentCheckbox(pair) : undefined;
+            const before = box?.checked;
+            let ok = false;
+            try {
+              ok = await fillCampusPeriod(pair, values, box);
+            } finally {
+              if (box && before !== undefined) this.rememberChange(box, before, box.checked);
+              if (!ok && box && before === false && box.checked && monthPair(pair[0])) {
+                pendingMonths.push({ pair, box, start: values[0] });
+              }
+              pair.forEach((input, i) => {
+                this.rememberChange(input, '', this.readUndoValue(input));
+                if (ok) this.recordSuccess(i === 1 && box ? box : input);
+                else this.recordFailure(input, values[i], entries[i]!.fieldType);
+              });
+            }
           } else this.recordFailure(element, value || '', fieldType);
           continue;
         }
@@ -428,6 +489,14 @@ export class FormFiller {
       } catch (error) {
         if (element.isConnected) this.recordFailure(element, value || '', fieldType);
         console.error(`Failed to fill field ${fieldType}:`, error);
+      }
+    }
+    // 某些双月历直到下个字段获得焦点才关闭。只复核本次写入的值，不重复点击。
+    for (const { pair, box, start } of pendingMonths) {
+      if (ongoingMonthVisible(pair, box, start)) {
+        this.recordSuccess(pair[0]);
+        this.recordSuccess(box);
+        this.failures.delete(pair[1]);
       }
     }
   }

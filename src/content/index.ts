@@ -43,6 +43,29 @@ async function sendRuntimeMessage<T = any>(message: Message): Promise<MessageRes
 // 初始化
 const formDetector = new FormDetector();
 const formFiller = new FormFiller();
+
+// 必选下拉可能没有空选项。只有本人确认并且未观察到手填时才提供重新加载入口。
+const campusEditor = window === window.top && [
+  'campus-talent.alibaba.com/personal/resume',
+  'join.qq.com/resumeedit.html',
+  'jobs.bytedance.com/campus/resume/edit',
+  'zhaopin.meituan.com/web/personal-center/resume-detail',
+].includes(location.hostname + location.pathname);
+let manualChanges = false;
+let fillPage = '';
+if (campusEditor) {
+  const onEdit = (event: Event) => {
+    if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox'
+      && event.type !== 'click') return;
+    if (event.isTrusted && !event.composedPath().some(node =>
+      node instanceof Element && node.matches('[data-job-applymate-ui], [data-job-applymate-overlay]'))) manualChanges = true;
+  };
+  document.addEventListener('click', event => {
+    if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox') onEdit(event);
+  }, true);
+  document.addEventListener('input', onEdit, true);
+  document.addEventListener('change', onEdit, true);
+}
 const visualRegionFillController = createVisualRegionFillController({
   sendRuntimeMessage,
   fillElementValues: (values, shouldContinue) => formFiller.fillElementValues(
@@ -276,6 +299,7 @@ async function fillLocalFields(profile: UserProfile, fillId?: number, shouldCont
   const learned = await getLearnedFieldValues();
   if (!shouldContinue()) return [];
   formFiller.beginFillSession(fillId);
+  fillPage = location.href;
   await formFiller.prepareDynamicSections(profile);
   let scan = scanLocalFields(profile, learned);
   const attempted = new Set<DetectedField['element']>();
@@ -1096,7 +1120,11 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
     quickFillRunning = true;
     formFiller.undoLastFill(message.payload?.fillId).then((count) => {
       document.getElementById('job-applymate-failure-review')?.remove();
-      sendResponse({ success: true, data: { count, remainingRows: formFiller.remainingRows, remainingFields: formFiller.remainingFields } });
+      const { remainingRows, remainingFields } = formFiller;
+      const recoveryUrl = campusEditor && !manualChanges && fillPage === location.href
+        && (remainingRows || remainingFields) ? fillPage : undefined;
+      fillPage = '';
+      sendResponse({ success: true, data: { count, remainingRows, remainingFields, recoveryUrl } });
     }).catch((error) => {
       sendResponse({ success: false, error: error instanceof Error ? error.message : '撤销失败' });
     }).finally(() => { quickFillRunning = false; });
