@@ -90,7 +90,10 @@ export class FormDetector {
     if (element instanceof HTMLInputElement && [
       'file', 'password', 'reset', 'image', 'range', 'color',
     ].includes(element.type.toLowerCase())) return;
-    const isCombobox = element.getAttribute('role') === 'combobox'
+    const mtRange = location.hostname === 'zhaopin.meituan.com'
+      && element.matches('input[placeholder="在开始时间"],input[placeholder="结束时间"]')
+      && !!element.closest('.work_experience_edit .modal_form');
+    const isCombobox = mtRange || element.getAttribute('role') === 'combobox'
       || Boolean(element.closest('.ant-picker, .ant-select, .el-date-editor, .el-select, .arco-picker, .arco-select, .semi-datepicker, .semi-select, [data-picker], [data-select]'));
 
     const visible = element.getClientRects().length > 0
@@ -149,15 +152,15 @@ export class FormDetector {
     }
 
     // 两端共用 start_end_time，不能用容器名称推断每个输入框的方向。
-    const side = getDateRangeSide(element);
+    const side = mtRange ? element.getAttribute('placeholder') === '结束时间' ? 'end' : 'start' : getDateRangeSide(element);
     if (side && !FieldMatcher.isThirdPartyContact(
       identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.contextText,
     )) {
       const start = side === 'start';
       if (section === 'education') fieldType = start ? FieldType.EDUCATION_START_DATE : FieldType.GRADUATION_DATE;
-      if (section === 'experience') fieldType = start ? FieldType.START_DATE : FieldType.END_DATE;
+      if (mtRange || section === 'experience') fieldType = start ? FieldType.START_DATE : FieldType.END_DATE;
       if (section === 'projects') fieldType = start ? FieldType.PROJECT_START_DATE : FieldType.PROJECT_END_DATE;
-      if (section && section !== 'personal') confidence = 1;
+      if (mtRange || section && section !== 'personal') confidence = 1;
     }
 
     if (confidence >= 0.5 && fieldType !== FieldType.UNKNOWN) {

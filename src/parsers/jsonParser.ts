@@ -26,13 +26,12 @@ function stripHtml(html: string): string {
 }
 
 /** 拆分 "2024.09 - 2027.06" / "2026/03 - 2026/07" 这类日期区间 */
-function splitDateRange(date: string): { startDate: string; endDate: string } {
-  if (!date) return { startDate: '', endDate: '' };
-  const parts = date.split(/\s*[-—~至]\s*/);
-  return {
-    startDate: (parts[0] || '').trim(),
-    endDate: (parts[1] || '').trim(),
-  };
+function splitDateRange(item: { date?: string; startDate?: string; endDate?: string }) {
+  if (item.startDate || item.endDate) return { startDate: item.startDate || '', endDate: item.endDate || '' };
+  const date = typeof item.date === 'string' ? item.date.trim() : '';
+  // 先读完整的日期，再拆区间。年月、年月日中的连字符不是分隔符。
+  const match = date.match(/^(\d{4}(?:[年./-]\d{1,2}月?(?:[./-]\d{1,2}日?)?)?)\s*(?:[-—–~～]|至(?!今)|(?=至今)|to)\s*(\d{4}.*|至今|现在|present|now|current)?$/i);
+  return { startDate: match ? match[1] : date, endDate: match?.[2] || '' };
 }
 
 /** 取首行并截断，用作缺失标题时的兜底名称 */
@@ -102,14 +101,13 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
       majorCategory: e.majorCategory || e.disciplineCategory || e.majorType || '',
       degree: e.degree || '',
       academicDegree: e.academicDegree || e.degreeAwarded || '',
-      startDate: e.startDate || '',
-      endDate: e.endDate || '',
+      ...splitDateRange(e),
       gpa: e.gpa || '',
     }));
 
   const experience = (data.experience ?? [])
     .map((e: any) => {
-      const { startDate, endDate } = splitDateRange(e.date || '');
+      const { startDate, endDate } = splitDateRange(e);
       return {
         id: e.id || crypto.randomUUID(),
         company: e.company || '',
@@ -122,7 +120,7 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
 
   const projects = (data.projects ?? [])
     .map((p: any) => {
-      const { startDate, endDate } = splitDateRange(p.date || '');
+      const { startDate, endDate } = splitDateRange(p);
       const description = stripHtml(p.description || '');
       return {
         id: p.id || crypto.randomUUID(),

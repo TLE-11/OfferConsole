@@ -128,7 +128,7 @@ export function getDateRangeSide(element: Element): 'start' | 'end' | undefined 
     '[data-form-field-id="start_end_time"], [data-form-field-name="start_end_time"], [data-form-field-i18n-name="起止时间"]',
   );
   if (!container) {
-    if (!/^(?:起始日期|开始日期|结束日期|选择日期|请选择日期|开始时间|结束时间)$/.test(element.getAttribute('placeholder') || '')) return;
+    if (!/^(?:起始日期|开始日期|结束日期|选择日期|请选择日期|在?开始时间|结束时间)$/.test(element.getAttribute('placeholder') || '')) return;
     let parent = element.parentElement;
     for (let depth = 0; parent && depth < 7; depth++, parent = parent.parentElement) {
       const pair = Array.from(parent.querySelectorAll<HTMLInputElement>('input:not([type="hidden"], [type="checkbox"], [type="radio"])'))
@@ -136,7 +136,7 @@ export function getDateRangeSide(element: Element): 'start' | 'end' | undefined 
       if (pair.length < 2) continue;
       if (pair.length !== 2 || !pair.includes(element as HTMLInputElement)) return;
       const [start, end] = pair.map(input => input.placeholder.trim());
-      if (/^(?:起始|开始)(?:日期|时间)$/.test(start) && /^结束(?:日期|时间)$/.test(end)
+      if (/^(?:起始|在?开始)(?:日期|时间)$/.test(start) && /^结束(?:日期|时间)$/.test(end)
         || (start === end && /^(?:请)?选择日期$/.test(start) && /起止时间|在校时间|在职时间|至今|^\s*[-至]\s*$/.test(parent.textContent || ''))) {
         return pair[0] === element ? 'start' : 'end';
       }
