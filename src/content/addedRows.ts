@@ -33,7 +33,7 @@ export function rowInputs(module: HTMLElement): FormControl[] {
 }
 
 // 只跟踪新增前不存在的控件。整块重建、用户改过、无法唯一定位删除按钮时保留该行。
-export function trackAddedRow(module: HTMLElement, before: FormControl[]) {
+export function trackAddedRow(module: HTMLElement, before: FormControl[], canRemove = () => true) {
   if (typeof location === 'undefined' || !hosts.has(location.hostname)) return;
   const page = location.href;
   if (!before.every(input => module.contains(input))) return;
@@ -65,7 +65,7 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[]) {
     inputs,
     dispose,
     remove(owned: (input: FormControl) => boolean = () => false) {
-      if (modified || page !== location.href || !module.isConnected || before.some(input => !module.contains(input))
+      if (!canRemove() || modified || page !== location.href || !module.isConnected || before.some(input => !module.contains(input))
         || inputs.some((input, i) => !module.contains(input) || (getLogicalControlValue(input) !== original[i] && !owned(input)))) return false;
       const candidates = Array.from(module.querySelectorAll<HTMLElement>('button, [role=button], [title], [aria-label], span, div'))
         .filter(node => node.getClientRects().length && !node.matches(':disabled, [aria-disabled=true]')
@@ -101,7 +101,7 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[]) {
         const dialogs = removalTooltips();
         if (!dialogs.length) continue;
         const row = action.closest('.table-field-tiled-item');
-        if (modified || dialogs.length !== 1 || !row || page !== location.href || !module.contains(row)
+        if (!canRemove() || modified || dialogs.length !== 1 || !row || page !== location.href || !module.contains(row)
           || before.some(input => !module.contains(input) || row.contains(input))
           || inputs.some((input, i) => !row.contains(input) || (getLogicalControlValue(input) !== original[i] && !owned(input)))
           || rowInputs(row as HTMLElement).some(input => !inputs.includes(input))) return;

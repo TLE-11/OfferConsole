@@ -392,6 +392,9 @@ test('不能撤掉用户后来编辑的新增行，也不能删同模块旧行',
     assert.equal(row?.remove(), false);
     assert.equal(deletes, 0);
     added[0].value = '';
+    // 替换空白教育行前，新空行失效时不能删除目标行。
+    assert.equal(trackAddedRow(module, [old], () => false)?.remove(), false);
+    assert.equal(deletes, 0);
     assert.equal(trackAddedRow(module, [old])?.remove(), true);
     assert.equal(deletes, 1);
   } finally {
@@ -469,5 +472,73 @@ test('至今只在月历关闭后按主表单的两端和本行复选框核验',
     Object.assign(document, { querySelectorAll: originalQuery });
     if (style) Object.defineProperty(globalThis, 'getComputedStyle', style);
     else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+  }
+});
+
+function educationTemplate() {
+  let selection = '';
+  let hidden = false;
+  const fields = Array.from({ length: 12 }, (_, i) => Object.assign(new Input('', {}), {
+    getClientRects: () => [1],
+    getAttribute: (key: string) => key === 'placeholder' ? ['请选择', '起始日期', '结束日期', '学校全称'][i] : null,
+    closest: (selector: string) => i === 0 && selector.startsWith('.next-select') ? {
+      querySelectorAll: () => [], querySelector: (q: string) => q === '.next-select-values' ? { textContent: selection } : null,
+    } : null,
+  })) as unknown as HTMLInputElement[];
+  const row = { querySelectorAll: () => fields, querySelector: () => hidden ? {} : null } as unknown as HTMLElement;
+  return { fields, row, select: (value: string) => { selection = value; }, hide: (value: boolean) => { hidden = value; } };
+}
+
+test('阿里只允许替换整行空白且结构匹配的教育占位行，保留已有选择、手填和隐藏字段', async () => {
+  const { blankEducation } = await import('./aliEducationUndo.ts');
+  const { fields, row, select, hide } = educationTemplate();
+  assert.equal(blankEducation(row), true);
+  select('硕士');
+  assert.equal(blankEducation(row), false);
+  assert.equal(blankEducation(row, fields[0]), true);
+  assert.equal(blankEducation(row, fields[1]), false);
+  fields[4].value = '手填院系';
+  assert.equal(blankEducation(row, fields[0]), false);
+  fields[4].value = '';
+  hide(true);
+  assert.equal(blankEducation(row, fields[0]), false);
+  hide(false);
+  fields.pop();
+  assert.equal(blankEducation(row, fields[0]), false);
+});
+
+test('阿里原空行不属于这次填写、已被手改或已切换页面时，不添加替换行', async () => {
+  const { captureAliEducation } = await import('./aliEducationUndo.ts');
+  const prior = ['document', 'window', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  const template = educationTemplate();
+  const add = { textContent: '添加教育情况', type: 'button', getClientRects: () => [1], closest: () => null,
+    click: () => assert.fail('不应添加空行') };
+  const module = { isConnected: true, contains: () => true, querySelector: () => null,
+    querySelectorAll: (selector: string) => selector === 'button' ? [add] : [template.row] };
+  const page = new URL('https://campus-talent.alibaba.com/personal/resume');
+  let onKey: (event: object) => void = () => assert.fail();
+  try {
+    const frame = { get top() { return this; } };
+    Object.assign(globalThis, { location: page, window: frame,
+      document: { querySelectorAll: () => [module], addEventListener(type: string, listener: typeof onKey) {
+        if (type === 'keydown') onKey = listener;
+      } } });
+    const original = captureAliEducation()!;
+    template.select('硕士');
+    assert.equal(await original.restore(() => false), 'unchanged');
+    onKey({ isTrusted: true, composedPath: () => [] });
+    assert.equal(await original.restore(() => true), 'unchanged');
+    assert.equal(captureAliEducation(), undefined);
+    template.select('');
+    const next = captureAliEducation()!;
+    template.select('硕士');
+    page.hash = 'other';
+    assert.equal(await next.restore(() => true), 'unchanged');
+    next.dispose();
+  } finally {
+    for (const [key, descriptor] of prior) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });
