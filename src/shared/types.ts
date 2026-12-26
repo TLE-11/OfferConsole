@@ -37,6 +37,8 @@ export interface PersonalInfo {
   hometown?: string;
   currentAddress?: string;
   selfEvaluation?: string;
+  jobDirection?: string;
+  availability?: string;
 }
 
 export interface EducationInfo {

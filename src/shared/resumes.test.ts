@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { UserProfile } from './types.ts';
+import { parseStoredResumeText, withMihoyoResumeDetails } from '../background/resumeSnapshot.ts';
 import { createBackupDocument, parseAndValidateBackup, serializeBackup } from './backup.ts';
 import {
   buildProfileForResume,
@@ -137,6 +139,104 @@ test('设置页基础资料覆盖简历误识别值，自我评价仍随简历�
   assert.equal(selected.personal.birthDate, '2002-09-16');
   assert.equal(selected.personal.phone, '13900001111');
   assert.equal(selected.personal.selfEvaluation, '面向产品岗位的自我评价');
+});
+
+test('求职方向和到岗信息只取当前简历，切换、删除或无快照时不借用默认内容', () => {
+  const old = createResumeVariant(legacyResume, {
+    id: 'old', parsedProfile: createResumeProfileSnapshot({
+      rawText: '', personal: { jobDirection: '设计', availability: '六月到岗' },
+    }),
+  });
+  const next = createResumeVariant({ ...legacyResume, fileName: '新版.pdf' }, {
+    id: 'new', parsedProfile: createResumeProfileSnapshot({
+      rawText: '', personal: { jobDirection: '开发', availability: '   ' },
+    }),
+  });
+  const unparsed = createResumeVariant({ ...legacyResume, fileName: '未解析.pdf' }, { id: 'unparsed' });
+  const profile: UserProfile = {
+    personal: { name: '张三', phone: '', email: '', birthDate: '', gender: '',
+      jobDirection: '默认方向', availability: '旧到岗时间', selfEvaluation: '默认评价', homepage: 'https://example.org' },
+    education: [], experience: [], projects: [], skills: [], certifications: [], customInformation: [],
+    resume: old, resumes: [old, next, unparsed],
+  };
+  const before = structuredClone(profile);
+  const read = (id: string | null | undefined, source = profile) => {
+    const { jobDirection, availability } = buildProfileForResume(source, id).personal;
+    return [jobDirection, availability];
+  };
+  assert.deepEqual(read(undefined), ['设计', '六月到岗']);
+  assert.deepEqual(read('new'), ['开发', undefined]);
+  for (const id of [null, 'missing', 'unparsed']) assert.deepEqual(read(id), [undefined, undefined]);
+  const removed = removeResumeVariant(profile, 'old');
+  assert.deepEqual(read(undefined, removed), ['开发', undefined]);
+  assert.deepEqual(read('old', removed), [undefined, undefined]);
+  const single = buildProfileForResume({ ...profile, resume: unparsed, resumes: [unparsed] }, 'unparsed');
+  assert.equal(single.personal.jobDirection, undefined);
+  assert.equal(single.personal.availability, undefined);
+  assert.equal(single.personal.selfEvaluation, profile.personal.selfEvaluation);
+  assert.equal(single.personal.homepage, profile.personal.homepage);
+  assert.deepEqual(profile, before);
+});
+
+test('米哈游旧快照从所选文件临时补充主页、求职方向和到岗时间，不改原资料和其他字段', () => {
+  const old = createResumeVariant({ ...legacyResume, parsedText: '求职方向：其他方向' }, {
+    id: 'old', parsedProfile: createResumeProfileSnapshot({
+      rawText: '', personal: { homepage: 'https://old.example.org' },
+    }),
+  });
+  const selected = createResumeVariant({
+    ...legacyResume, fileName: '新版.pdf', parsedText: [
+      '个人信息', '示例人', 'GitHub: sample-dev', '求职方向：软件开发', '随时到岗', '电话：13800000000',
+    ].join('\n'),
+  }, {
+    id: 'selected', parsedProfile: createResumeProfileSnapshot({
+      rawText: '', personal: { selfEvaluation: '用户评价', jobDirection: '   ' },
+      experience: [{ company: '示例公司' }],
+    }),
+  });
+  const profile: UserProfile = {
+    personal: { name: '', phone: '', email: '', birthDate: '', gender: '', homepage: 'https://old.example.org' },
+    education: [], experience: [], projects: [], skills: [], certifications: [], customInformation: [],
+    resume: old, resumes: [old, selected],
+  };
+  const before = structuredClone(profile);
+  const updated = withMihoyoResumeDetails(profile, 'selected');
+  const snapshot = resolveResumeSelection(updated, 'selected')?.parsedProfile;
+  assert.deepEqual(snapshot?.personal, {
+    homepage: 'https://github.com/sample-dev', jobDirection: '软件开发', availability: '随时到岗', selfEvaluation: '用户评价',
+  });
+  assert.equal(snapshot?.experience, selected.parsedProfile?.experience);
+  assert.equal(updated.resumes?.[0], old);
+  assert.equal(updated.personal, profile.personal);
+  assert.equal(buildProfileForResume(updated, 'selected').personal.homepage, 'https://github.com/sample-dev');
+  assert.equal(withMihoyoResumeDetails(updated, 'selected'), updated);
+  for (const id of [null, 'missing']) assert.equal(withMihoyoResumeDetails(profile, id), profile);
+  assert.deepEqual(profile, before);
+});
+
+test('旧 JSON 首次迁移和米哈游补全都用结构化规则，保留明确主页和已有方向', () => {
+  const parsedText = JSON.stringify({
+    basic: { github: 'demo-dev', jobDirection: '文件内方向' }, personal: { availability: '每周4天' },
+  });
+  const migrated = createResumeProfileSnapshot(parseStoredResumeText('.JSON', parsedText));
+  assert.equal(migrated.personal.homepage, 'https://github.com/demo-dev');
+  assert.equal(migrated.personal.jobDirection, '文件内方向');
+  assert.equal(migrated.personal.availability, '每周4天');
+  const selected = createResumeVariant({ ...legacyResume, fileName: '示例.json', fileType: 'json', parsedText }, {
+    id: 'json', parsedProfile: createResumeProfileSnapshot({ rawText: '', personal: { jobDirection: '已确认方向' } }),
+  });
+  const profile: UserProfile = {
+    personal: { name: '', phone: '', email: '', birthDate: '', gender: '', homepage: 'https://manual.example.org' },
+    education: [], experience: [], projects: [], skills: [], certifications: [], customInformation: [], resumes: [selected],
+  };
+  const current = buildProfileForResume(withMihoyoResumeDetails(profile), undefined).personal;
+  assert.equal(current.homepage, profile.personal.homepage);
+  assert.equal(current.jobDirection, '已确认方向');
+  assert.equal(current.availability, '每周4天');
+  for (const text of ['{', '', undefined]) {
+    const invalid = { ...profile, resumes: [{ ...selected, parsedText: text }] };
+    assert.equal(withMihoyoResumeDetails(invalid), invalid);
+  }
 });
 
 test('简历没有解析出项目、经历或技能时使用个人信息页的数据', () => {

@@ -1,3 +1,13 @@
+// 只处理本人明确标记为 GitHub 的字段，不从邮箱、仓库地址或组织目录猜主页。
+export function githubHomepage(fields: string[]): string | undefined {
+  const logins = fields.map(s => s.trim()).filter(Boolean).map(value =>
+    value.match(/^https?:\/\/github\.com\/([^/]+)\/?$/i)?.[1] ?? value.replace(/^@/, ''));
+  const login = logins[0];
+  if (!login || !/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i.test(login)) return;
+  if (/^(?:none|null|undefined|unknown|na|about|contact|pricing|security|docs|support|orgs|organizations|users|login|logout|join|signup|settings|marketplace|topics|search|explore|features|trending|sponsors|issues|pulls|dashboard|notifications|codespaces|projects|repositories)$/i.test(login)) return;
+  if (logins.every(item => item.toLowerCase() === login.toLowerCase())) return 'https://github.com/' + login;
+}
+
 /** 将简历和旧数据中的政治面貌别名归一化为插件使用的标准值。 */
 export function normalizePoliticalStatusValue(value?: string): string {
   const text = String(value || '').trim();

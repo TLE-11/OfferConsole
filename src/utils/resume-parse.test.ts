@@ -283,6 +283,7 @@ test('JSON 兼容 personal 字段，不拿到岗时间、求职方向或现居�
     education: [{ school: '甲校' }], experience: [{ company: '甲单位' }],
   }));
   for (const [key, value] of Object.entries(personal)) assert.equal(parsed.personal?.[key], value);
+  assert.deepEqual([parsed.personal?.jobDirection, parsed.personal?.availability], ['后端', '随时到岗']);
   assert.ok(!parsed.personal?.selfEvaluation && !parsed.personal?.hometown);
   assert.ok(!parsed.education?.[0].schoolAddress && !parsed.experience?.[0].workLocation);
   const legacy = parseResumeJSON(JSON.stringify({ basic: { customFields: [{ label: '籍贯', value: '甲地' }] } }));
@@ -305,4 +306,62 @@ test('JSON 自定义字段保留本人标签，不移除括号中的其他人身
   ] } })).personal!;
   assert.deepEqual([valid.wechat, valid.gender, valid.ethnicity, valid.firstNamePinyin, valid.portfolioUrl],
     ['my_id', '女', '汉族', 'Ming', 'https://example.org/work']);
+});
+
+test('简历页眉独立识别 GitHub、方向和到岗时间，工作正文不替代本人资料', () => {
+  const parsed = NLPHelper.parseResumeText([
+    '个人信息', 'GitHub 账号：demo-user', '求职方向：后端开发', '随时到岗 | 可实习4个月，每周到岗3天 |',
+    '项目经历', 'GitHub: other-user', '求职方向：旧方向', '立即到岗',
+  ].join('\n')).personal!;
+  assert.equal(parsed.homepage, 'https://github.com/demo-user');
+  assert.equal(parsed.jobDirection, '后端开发');
+  assert.equal(parsed.availability, '随时到岗，可实习4个月，每周到岗3天');
+  assert.ok(!parsed.selfEvaluation);
+  const other = NLPHelper.parseResumeText('个人信息\n推荐人 GitHub: user\nGitHub: https://github.com/org/repo\n项目经历\n随时到岗').personal!;
+  assert.ok(!other.homepage && !other.availability);
+  for (const heading of ['紧急联系人', '开源项目', '推荐人信息', '团队成员']) {
+    assert.ok(!NLPHelper.parseResumeText('个人信息\n示例\n' + heading + '\nGitHub: other-user').personal?.homepage);
+  }
+});
+
+test('文本简历保留 GitHub 账号尾部字符，不能把无效账号裁成他人的主页', () => {
+  const homepage = (value: string) => NLPHelper.parseResumeText(
+    '个人信息\n • GitHub 账号：' + value + '  \r\n教育背景\n示例大学',
+  ).personal?.homepage;
+  assert.equal(homepage('demo-dev'), 'https://github.com/demo-dev');
+  for (const value of ['demo-dev_', 'demo-dev=', 'demo-dev -', 'https://github.com/demo-dev-', 'demo-dev/repo']) {
+    assert.equal(homepage(value), undefined, value);
+  }
+});
+
+test('JSON 明示 GitHub 账号时补齐个人主页，保留明确的主页和独立求职信息', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  const url = 'https://github.com/Sample-Dev42';
+  for (const data of [
+    { basic: { github: 'Sample-Dev42' } }, { personal: { github: url + '/' } },
+    { basic: { customFields: [{ label: 'GitHub 账号', value: '@Sample-Dev42' }] } },
+    { basic: { customFields: [{ label: 'GitHub', value: url }] } },
+  ]) assert.equal(parseResumeJSON(JSON.stringify(data)).personal?.homepage, url);
+  const profile = parseResumeJSON(JSON.stringify({
+    basic: { jobDirection: '软件开发', customFields: [
+      { label: 'GitHub', value: 'Sample-Dev42' }, { label: '个人主页', value: 'https://example.org/me' },
+    ] },
+    personal: { availability: '每周 4 天' },
+  })).personal!;
+  assert.deepEqual([profile.homepage, profile.jobDirection, profile.availability, profile.selfEvaluation],
+    ['https://example.org/me', '软件开发', '每周 4 天', '']);
+});
+
+test('JSON 忽略第三方、冲突、非 GitHub 账号及非个人主页的链接', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  for (const github of ['none', 'https://github.com/about', 'https://github.com/example/repo', 'https://github.com/orgs/example',
+    'https://github.com.example.org/name', 'https://github.com@evil.example.org/name', 'https://example.org/me',
+    'https://github.com/login', 'https://github.com/me?x=1', 'https://github.com/a/../b', 'a--b', '-x', 'a'.repeat(40)]) {
+    assert.ok(!parseResumeJSON(JSON.stringify({ basic: { github } })).personal?.homepage, github);
+  }
+  const customFields = ['推荐人 GitHub', 'GitHub（团队）', 'GitHub 项目', '个人博客', '求职方向（推荐人）']
+    .map(label => ({ label, value: 'Sample-Dev42' }));
+  const profile = parseResumeJSON(JSON.stringify({ basic: { customFields } })).personal!;
+  assert.ok(!profile.homepage && !profile.jobDirection);
+  assert.ok(!parseResumeJSON(JSON.stringify({ basic: { github: 'dev1' }, personal: { github: 'dev2' } })).personal?.homepage);
 });

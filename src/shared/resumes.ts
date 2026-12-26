@@ -285,11 +285,15 @@ export function buildProfileForResume(
   profile: UserProfile,
   resumeId: string | null | undefined,
 ): UserProfile {
+  // 求职方向和到岗时间随简历版本变化，不能用旧简历留在全局资料里的值兜底。
+  const defaults = { ...profile.personal };
+  delete defaults.jobDirection;
+  delete defaults.availability;
   const selected = resolveResumeSelection(profile, resumeId);
-  if (!selected && resumeId == null) return profile;
+  if (!selected && resumeId == null) return { ...profile, personal: defaults };
   const otherResumes = getResumeLibrary(profile).filter(item => item.id !== selected?.id);
   const useSingleResumeDefaults = !!selected && !otherResumes.length && !profile.resumeSourceRemoved;
-  if (useSingleResumeDefaults && !selected?.parsedProfile) return profile;
+  if (useSingleResumeDefaults && !selected?.parsedProfile) return { ...profile, personal: defaults };
 
   // 选中的版本未解析或已删除时，不能偷偷换成默认简历的经历。
   const snapshot = selected?.parsedProfile ?? createResumeProfileSnapshot({ rawText: '' });
@@ -301,11 +305,11 @@ export function buildProfileForResume(
       .filter(([, value]) => typeof value === 'string' && value.trim()),
   );
   const globalPersonal = Object.fromEntries(
-    Object.entries(profile.personal)
+    Object.entries(defaults)
       .filter(([key, value]) => key !== 'selfEvaluation' && typeof value === 'string' && value.trim()),
   );
   const personal = {
-    ...profile.personal,
+    ...defaults,
     selfEvaluation: allowFallback ? profile.personal.selfEvaluation : '',
     ...parsedPersonal,
     ...globalPersonal,

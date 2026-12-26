@@ -2,6 +2,7 @@ import { trackAddedRow } from './addedRows.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeUserProfile } from '../shared/storage.ts';
+import { buildProfileForResume, createResumeProfileSnapshot, removeResumeVariant } from '../shared/resumes.ts';
 import { FieldType, type DetectedField, type UserProfile } from '../shared/types.ts';
 import { getDateRangeSide } from './formSections.ts';
 import { fusionSelection } from './controlSemantics.ts';
@@ -13,6 +14,7 @@ import { withNamePinyin } from '../background/namePinyin.ts';
 // 只模拟读取表单所需的 DOM。写入操作由浏览器冒烟测试覆盖。
 class Input {
   value = '';
+  maxLength = -1;
   id = '';
   type = 'text';
   isConnected = true;
@@ -102,7 +104,7 @@ test('两所学校和两家公司按已有行反序回填，工作地点不借�
   assert.deepEqual(filler.buildFillPreview(fields, data).map(item => item.value), ['上海市', '物流']);
 });
 
-test('米哈游只推断有依据的学校所在地，行业建议不会自动写入，工作地点须明确', t => {
+test('米哈游学校所在地与行业按已知名称精确匹配，工作地点须明确', t => {
   Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
   t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
   const preview = (fields: DetectedField[], data: UserProfile) =>
@@ -115,10 +117,117 @@ test('米哈游只推断有依据的学校所在地，行业建议不会自动�
 
   const internship = profile();
   internship.experience = [{ id: 'a', company: '快手', position: '实习', startDate: '', endDate: '', description: '' }];
-  const job = card('实习经历', FieldType.INDUSTRY, FieldType.WORK_LOCATION);
-  assert.deepEqual(preview(job, internship), []);
+  const job = card('实习经历', FieldType.COMPANY, FieldType.INDUSTRY, FieldType.WORK_LOCATION);
+  assert.deepEqual(preview(job, internship), ['快手', '互联网']);
   internship.experience[0].workLocation = '上海市';
+  assert.deepEqual(preview(job, internship), ['快手', '互联网', '上海市']);
+  job[0].element.value = '快手';
+  job[1].element.value = '已有行业';
   assert.deepEqual(preview(job, internship), ['上海市']);
+  job[1].element.value = '';
+  internship.experience[0].industry = '文化传媒';
+  assert.deepEqual(preview(job, internship), ['文化传媒', '上海市']);
+  delete internship.experience[0].industry;
+  location.hash = '#/other';
+  assert.deepEqual(preview(job, internship), ['上海市']);
+});
+
+test('米哈游反序的多段实习只给正好匹配的公司补行业，不把相似名称当作同一单位', t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const data = profile();
+  data.experience = ['小红书', '甲公司', '快手工艺厂'].map((company, i) => ({
+    company, id: String(i), position: '实习', industry: i === 1 ? '金融' : '', startDate: '', endDate: '', description: '',
+  }));
+  const fields = ['快手工艺厂', '甲公司', '小红书'].flatMap(company => {
+    const row = card('实习经历', FieldType.COMPANY, FieldType.INDUSTRY);
+    row[0].element.value = company;
+    return row;
+  });
+  assert.deepEqual(new FormFiller().buildFillPreview(fields, data).map(item => item.value), ['金融', '互联网']);
+});
+
+test('自动推断行业须精确核对公司，联动改写公司名时跳过，不受控件顺序影响', async t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const data = profile();
+  data.experience = [{ company: '快手', id: 'a', position: '实习', startDate: '', endDate: '', description: '' }];
+  const fields = card('实习经历', FieldType.INDUSTRY, FieldType.COMPANY);
+  const [industry, company] = fields.map(item => item.element);
+  const filler = new FormFiller();
+  for (const other of ['快手（外包）', '其他公司（快手）']) {
+    company.value = other;
+    assert.deepEqual(filler.buildFillPreview(fields, data), []);
+  }
+  for (const actual of ['其他公司', '快手']) {
+    company.value = '';
+    filler['fillField'] = async (element, value) => {
+      element.value = element === company ? actual : value;
+      return true;
+    };
+    await filler.fillForm(fields, data);
+    assert.equal(industry.value, actual === '快手' ? '互联网' : '');
+  }
+});
+
+test('米哈游个人主页和自述仅从当前资料取得，独立于作品链接和旧记忆', t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const data = profile();
+  const fields = card('个人信息', FieldType.HOMEPAGE, FieldType.SELF_EVALUATION, FieldType.PORTFOLIO_URL);
+  Object.assign(data.personal, { homepage: 'https://github.com/demo-user', jobDirection: '后端开发 / 服务治理', availability: '每周到岗4天' });
+  const filler = new FormFiller();
+  const preview = () => filler.buildFillPreview(fields, data).map(item => item.value);
+  assert.deepEqual(preview(), [data.personal.homepage]);
+  data.experience = ['甲公司', '乙公司'].map((company, i) => ({
+    company, id: String(i), position: i ? '研发实习生（网关方向）' : '研发实习生（存储方向）',
+    startDate: '', endDate: '', description: '不应整段复制工作职责',
+  }));
+  assert.deepEqual(preview(), [data.personal.homepage, '我在甲公司和乙公司担任研发实习生，分别参与存储和网关相关工作。求职方向为后端开发、服务治理。每周到岗4天。']);
+  Object.assign(fields[1].element, { maxLength: 8 });
+  assert.deepEqual(preview(), [data.personal.homepage]);
+  Object.assign(fields[1].element, { maxLength: -1 });
+  fields[0].element.value = 'https://example.org';
+  fields[1].element.value = '已有内容';
+  assert.deepEqual(preview(), []);
+  fields[1].element.value = '';
+  location.hash = '#/other';
+  assert.deepEqual(preview(), []);
+  location.hash = '#/campus/resume/position/edit/123';
+  data.personal.selfEvaluation = '本人自述';
+  assert.deepEqual(preview(), ['本人自述']);
+});
+
+test('选中简历只有意向时，不把设置页旧实习或网站旧答案拼进米哈游自述', t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const data = profile();
+  data.experience = [{ id: 'a', company: '旧单位', position: '开发实习生', description: '', startDate: '', endDate: '' }];
+  data.resumes = [{ id: 'new', fileName: 'new.json', fileData: '', fileType: 'json', uploadDate: '', category: '新',
+    parsedProfile: createResumeProfileSnapshot({ rawText: '', personal: { jobDirection: '设计', availability: '随时到岗' } }) }];
+  const fields = card('个人信息', FieldType.SELF_EVALUATION);
+  const filler = new FormFiller();
+  const prior = { [filler.getFieldSignature(fields[0].element)]: { value: '旧自述' } } as any;
+  assert.deepEqual(filler.buildFillPreview(fields, buildProfileForResume(data, 'new'), prior), []);
+});
+
+test('删除默认简历后，仅在选择剩余简历时才用它生成米哈游自述', t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const data = profile();
+  const old = { id: 'old', fileName: 'old.json', fileData: 'old', fileType: 'json', uploadDate: '', category: '旧' };
+  data.resume = old;
+  data.resumes = [old, { ...old, id: 'new', fileName: 'new.json', fileData: 'new',
+    parsedProfile: createResumeProfileSnapshot({
+      rawText: '', personal: { jobDirection: '开发', availability: '随时到岗' },
+      experience: [{ company: '甲公司', position: '研发实习生' }],
+    }),
+  }];
+  const remaining = removeResumeVariant(data, 'old');
+  const fields = card('个人信息', FieldType.SELF_EVALUATION);
+  const preview = (id: string | null) => new FormFiller().buildFillPreview(fields, buildProfileForResume(remaining, id));
+  assert.deepEqual(preview('new').map(item => item.value), ['我在甲公司担任研发实习生。求职方向为开发。随时到岗。']);
+  assert.deepEqual(preview(null), []);
 });
 
 test('选中简历时，曾补录的旧公司名和旧结束月不覆盖当前快照', () => {

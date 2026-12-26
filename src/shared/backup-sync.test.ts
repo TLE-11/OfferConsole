@@ -102,7 +102,8 @@ test('V1 备份可保存多份简历的分类与原文件名', () => {
       fileType: 'pdf',
       uploadDate: '2026-09-07T00:00:00.000Z',
       parsedProfile: {
-        personal: { name: '张三', lastNamePinyin: 'Zhang', firstNamePinyin: 'San', homepage: 'https://example.org' },
+        personal: { name: '张三', lastNamePinyin: 'Zhang', firstNamePinyin: 'San', homepage: 'https://example.org',
+          jobDirection: '产品设计', availability: '每周可实习4天' },
         education: [{
           id: 'edu-1', school: '新疆大学', schoolAddress: '乌鲁木齐', college: '电气工程学院', educationType: '统招全日制',
           major: '能源动力', majorCategory: '动力工程及工程热物理', degree: '硕士研究生',
@@ -132,6 +133,8 @@ test('V1 备份可保存多份简历的分类与原文件名', () => {
   const snapshot = result.document.data.userProfile?.resumes?.[0]?.parsedProfile;
   assert.equal(snapshot?.personal.firstNamePinyin, 'San');
   assert.equal(snapshot?.personal.homepage, 'https://example.org');
+  assert.equal(snapshot?.personal.jobDirection, '产品设计');
+  assert.equal(snapshot?.personal.availability, '每周可实习4天');
   assert.equal(snapshot?.education[0].schoolAddress, '乌鲁木齐');
   assert.equal(snapshot?.experience[0].industry, '制造业');
   assert.equal(snapshot?.experience[0].workLocation, '杭州');
@@ -142,7 +145,8 @@ test('V1 备份可保存多份简历的分类与原文件名', () => {
 });
 
 test('默认资料和独立简历中的新增字段都只接受字符串', () => {
-  for (const bad of [{ personal: { portfolioUrl: [] } }, { education: [{ schoolAddress: 1 }] },
+  for (const bad of [{ personal: { portfolioUrl: [] } }, { personal: { availability: 6 } },
+    { personal: { jobDirection: [] } }, { education: [{ schoolAddress: 1 }] },
     { experience: [{ workLocation: {} }] }, { experience: [{ industry: true }] }]) {
     const document = JSON.parse(validJson());
     const profile = document.data.userProfile;
