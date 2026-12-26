@@ -1,4 +1,6 @@
 import { FormDetector, type UnmatchedField } from './formDetector';
+import { isMihoyoResume } from './mihoyoDates';
+import { isMihoyoAuxiliary } from './mihoyoResume';
 import { findLogicalFormBlock, getDateRangeSide, getElementSection } from './formSections';
 import { FormFiller, type FillFailure } from './formFiller';
 import { OpenQuestionDetector } from './openQuestionDetector';
@@ -18,7 +20,7 @@ import { runProgressiveFill } from './progressiveFill.ts';
 import { findCustomInformationValue } from '../shared/learnedFields.ts';
 import { getChineseFieldLabel } from '../shared/fieldLabels.ts';
 import { detectProblemFromPage } from '../shared/problemDetector.ts';
-import { buildProfileForResume, resolveResumeSelection } from '../shared/resumes.ts';
+import { buildProfileForResume, resolveResumeSelection, usesResumeSnapshot } from '../shared/resumes.ts';
 import type {
   DetectedField,
   FillResult,
@@ -45,23 +47,27 @@ const formDetector = new FormDetector();
 const formFiller = new FormFiller();
 
 // 必选下拉可能没有空选项。只有本人确认并且未观察到手填时才提供重新加载入口。
-const campusEditor = window === window.top && [
+const campusEditor = window === window.top && (location.hostname === 'jobs.mihoyo.com' || [
   'campus-talent.alibaba.com/personal/resume',
   'join.qq.com/resumeedit.html',
   'jobs.bytedance.com/campus/resume/edit',
   'zhaopin.meituan.com/web/personal-center/resume-detail',
-].includes(location.hostname + location.pathname);
+].includes(location.hostname + location.pathname));
 let manualChanges = false;
 let fillPage = '';
 if (campusEditor) {
   const onEdit = (event: Event) => {
-    if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox'
+    if (event.target instanceof HTMLInputElement && (event.target.type === 'checkbox'
+      || (isMihoyoResume() && event.target.type === 'radio'))
       && event.type !== 'click') return;
     if (event.isTrusted && !event.composedPath().some(node =>
       node instanceof Element && node.matches('[data-job-applymate-ui], [data-job-applymate-overlay]'))) manualChanges = true;
   };
   document.addEventListener('click', event => {
-    if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox') onEdit(event);
+    if (event.target instanceof HTMLInputElement && ['checkbox', 'radio'].includes(event.target.type)) onEdit(event);
+    // 下拉菜单和日历的选择不一定触发原生输入事件，用户操作后不再建议重载。
+    if (isMihoyoResume() && event.target instanceof Element
+      && event.target.closest('.ant-select-dropdown, .ant-picker-dropdown, .ant-select-clear, .ant-picker-clear')) onEdit(event);
   }, true);
   document.addEventListener('input', onEdit, true);
   document.addEventListener('change', onEdit, true);
@@ -282,6 +288,8 @@ function scanLocalFields(profile: UserProfile, learned: Record<string, LearnedFi
     !getControlValue(element) && isLikelyApplicationControl(element));
   const extras = unmatched.flatMap(item => {
     const { element, identifiers } = item;
+    const section = getElementSection(element);
+    if (usesResumeSnapshot(profile) && (section === 'education' || section === 'experience' || section === 'projects')) return [];
     const label = getUnmatchedFieldLabel(item);
     const entry = learned[formFiller.getFieldSignature(element)];
     // 旧版可能把紧急电话记成 personal.phone。第三方字段只复用明确保存的补填答案。
@@ -467,6 +475,7 @@ function collectPageScanFields(): ScannedPageField[] {
 function isLikelyApplicationControl(
   element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ): boolean {
+  if (isMihoyoAuxiliary(element)) return false;
   const identifiers = FieldMatcher.extractIdentifiers(element);
   if (FieldMatcher.isVerificationCode(
     identifiers.name, identifiers.id, identifiers.placeholder, identifiers.labelText, identifiers.autocomplete,
@@ -531,7 +540,7 @@ function getReviewControlContainer(
   element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
 ): Element {
   if (isChoiceControl(element)) {
-    return element.closest('[role="radiogroup"], [role="group"], fieldset')
+    return element.closest('.ant-radio-group, [role="radiogroup"], [role="group"], fieldset')
       || element.closest('label')
       || element.parentElement
       || element;
@@ -1120,11 +1129,12 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
     quickFillRunning = true;
     formFiller.undoLastFill(message.payload?.fillId).then((count) => {
       document.getElementById('job-applymate-failure-review')?.remove();
-      const { remainingRows, remainingFields } = formFiller;
+      const { remainingRows, remainingFields, remainingValidation } = formFiller;
       const recoveryUrl = campusEditor && !manualChanges && fillPage === location.href
-        && (remainingRows || remainingFields) ? fillPage : undefined;
+        && (location.hostname !== 'jobs.mihoyo.com' || (isMihoyoResume() && !remainingRows && !remainingFields))
+        && (remainingRows || remainingFields || remainingValidation) ? fillPage : undefined;
       fillPage = '';
-      sendResponse({ success: true, data: { count, remainingRows, remainingFields, recoveryUrl } });
+      sendResponse({ success: true, data: { count, remainingRows, remainingFields, remainingValidation, recoveryUrl } });
     }).catch((error) => {
       sendResponse({ success: false, error: error instanceof Error ? error.message : '撤销失败' });
     }).finally(() => { quickFillRunning = false; });

@@ -55,6 +55,23 @@ test('同一行的出生日期和电话会分别提取', () => {
   assert.equal(personal.email, 'candidate@example.com');
 });
 
+test('仅在电话和微信共用标签时复用手机号', () => {
+  for (const label of ['电话/微信', '手机 ／ 微信号', '手机号、微信']) {
+    const personal = NLPHelper.parseResumeText(label + '：13812345678 | candidate@example.com').personal!;
+    assert.equal(personal.wechat, '13812345678');
+    assert.equal(personal.phone, personal.wechat);
+  }
+  assert.equal(NLPHelper.parseResumeText('电话：13812345678').personal?.wechat, undefined);
+});
+
+test('教育及实习起止日期不作出生日期，不能把两位月份截成 0', () => {
+  for (const line of ['甲大学 本科 2021.09 - 2025.06', '乙公司 2025年12月至今', '乙公司 2025/11 to 2026/09', '2025-00']) {
+    assert.equal(NLPHelper.extractUnlabeledFields(line).birthDate, undefined);
+  }
+  assert.equal(NLPHelper.parseResumeText('张明\n教育经历\n甲大学 2024.09').personal?.birthDate, undefined);
+  assert.equal(NLPHelper.parseResumeText('张明 2002年12月\n教育经历\n甲大学 2024.09').personal?.birthDate, '2002-12');
+});
+
 test('微信字段不会收录紧随其后的手机号和邮箱', () => {
   const personal = NLPHelper.extractLabeledFields(
     '微信：18463028036 | liwenqiang10_10@163.com',
@@ -141,6 +158,19 @@ test('机构名含「研究」时不与职位对调', () => {
   const experience = NLPHelper.parseResumeText(RESUME).experience!;
   assert.equal(experience[2].company, '国务院发展研究中心大数据研究院');
   assert.equal(experience[2].position, '产品经理');
+});
+
+test('公司 · 团队｜岗位格式保留岗位内的空格和方向，团队跟着对应的经历', () => {
+  const jobs = NLPHelper.parseExperienceSection([
+    '示例甲 · 研发中心｜AI 平台开发实习生（计算方向） 2025.03 - 2025.09',
+    '参与开发。',
+    '示例乙 · 云服务｜研发工程师 2025.09 - 至今',
+    '维护平台。',
+  ]);
+  assert.deepEqual(jobs.map(job => [job.company, job.position, job.description, job.endDate]), [
+    ['示例甲', 'AI 平台开发实习生（计算方向）', '研发中心｜参与开发。', '2025-09'],
+    ['示例乙', '研发工程师', '云服务｜维护平台。', '至今'],
+  ]);
 });
 
 test('经历起止时间归一化为 YYYY-MM', () => {

@@ -229,13 +229,14 @@ function App() {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab.id) throw new Error('没有可用的当前页面');
-      const response = await sendMessageToActiveTab<{ count: number; remainingRows?: number; remainingFields?: number; recoveryUrl?: string }>(tab.id, { type: 'UNDO_LAST_FILL' });
+      const response = await sendMessageToActiveTab<{ count: number; remainingRows?: number; remainingFields?: number; remainingValidation?: number; recoveryUrl?: string }>(tab.id, { type: 'UNDO_LAST_FILL' });
       if (!response.success) throw new Error(response.error || '撤销失败');
       const data = response.data;
       const restored = data?.count ? '已恢复 ' + data.count + ' 个字段' : '没有可恢复的字段';
       const fields = data?.remainingFields ? '，还有 ' + data.remainingFields + ' 个字段未恢复' : '';
       const rows = data?.remainingRows ? '，还有 ' + data.remainingRows + ' 条新增经历' : '';
-      const summary = restored + fields + rows;
+      const validation = data?.remainingValidation ? '，原空白项仍有 ' + data.remainingValidation + ' 条校验提示' : '';
+      const summary = restored + fields + rows + validation;
       if (data?.recoveryUrl && tab.url === data.recoveryUrl) {
         const discard = confirm(summary + '。\n\n是否重新加载本页，恢复网站上次保存的简历？'
           + '所有未保存的手填内容也会丢失，网站自动暂存的内容可能保留。取消可留在当前页面。');
@@ -245,7 +246,7 @@ function App() {
           await chrome.tabs.reload(tab.id);
         }
       } else {
-        alert(summary + (rows || fields ? '，请在原页面核对。' : ''));
+        alert(summary + (rows || fields || validation ? '，请在原页面核对。' : ''));
       }
     } catch (error) {
       alert(error instanceof Error ? error.message : '撤销失败');
@@ -427,7 +428,8 @@ function App() {
         const remainingRows = successes.reduce((sum, item) => sum + (item.response.data?.remainingRows || 0), 0);
         const remainingFields = successes.reduce((sum, item) => sum + (item.response.data?.remainingFields || 0), 0);
         const recoveryUrl = successes.find(item => item.frameId === 0)?.response.data?.recoveryUrl;
-        return { success: true, data: { count, remainingRows, remainingFields, recoveryUrl } as T };
+        const remainingValidation = successes.reduce((sum, item) => sum + (item.response.data?.remainingValidation || 0), 0);
+        return { success: true, data: { count, remainingRows, remainingFields, remainingValidation, recoveryUrl } as T };
       }
       if (message.type === 'PREVIEW_FILL') {
         // 一个页面可能有多个 iframe，只有整页唯一可选的简历框才允许写入。

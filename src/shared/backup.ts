@@ -73,6 +73,7 @@ function validateResumeProfileSnapshot(value: unknown): boolean {
 
 function validateUserProfile(value: unknown): value is UserProfile {
   if (!isPlainObject(value) || !isPlainObject(value.personal)) return false;
+  if (value.resumeSourceRemoved !== undefined && typeof value.resumeSourceRemoved !== 'boolean') return false;
   if (!hasOnlyStringFields(value.personal, [
     'name', 'gender', 'birthDate', 'phone', 'email', 'wechat', 'idCard',
     'politicalStatus', 'ethnicity', 'hometown', 'currentAddress', 'selfEvaluation',

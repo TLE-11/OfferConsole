@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createBackupDocument, parseAndValidateBackup, serializeBackup } from './backup.ts';
 import {
   buildProfileForResume,
   createResumeProfileSnapshot,
@@ -27,7 +28,9 @@ test('旧版单简历自动迁移为默认分类且保留原文件名', () => {
 });
 
 test('显式空简历库不会重新恢复旧版简历', () => {
-  assert.deepEqual(getResumeLibrary({ resume: legacyResume, resumes: [] }), []);
+  const profile = { resume: legacyResume, resumes: [] };
+  assert.deepEqual(getResumeLibrary(profile), []);
+  assert.equal(resolveResumeSelection(profile, undefined), undefined);
 });
 
 test('同一文件重复添加时更新原条目而不是追加副本', () => {
@@ -64,6 +67,7 @@ test('本次可明确选择不上传或指定简历', () => {
   assert.equal(resolveResumeSelection(profile, 'operation')?.fileName, '运营版.pdf');
   assert.equal(resolveResumeSelection(profile, 'missing'), undefined);
   assert.equal(resolveResumeSelection(profile, undefined)?.fileName, legacyResume.fileName);
+  assert.equal(resolveResumeSelection(profile, undefined), profile.resumes[0]);
 });
 
 test('插件分类不会改写简历原文件名', () => {
@@ -200,6 +204,14 @@ test('简历包含有效项目时仍使用当前简历的独立项目', () => {
   assert.equal(selected.projects[0]?.name, '简历定制项目');
 });
 
+test('旧快照中被截断成零月的入学日期不能作为出生年份', () => {
+  const resume = createResumeVariant(legacyResume, {
+    id: 'old',
+    parsedProfile: { personal: { birthDate: '2025-00' }, education: [], experience: [], projects: [], skills: [] },
+  });
+  assert.equal(normalizeResumeLibrary({ resumes: [resume] })[0].parsedProfile?.personal.birthDate, '');
+});
+
 test('旧简历快照中的出生日期脏数据会在加载时自动清理', () => {
   const resumes = normalizeResumeLibrary({
     resumes: [{
@@ -295,4 +307,137 @@ test('切换简历时不能跨学校、跨学历或按序号补入另一段经�
   const selected = buildProfileForResume(profile, 'chosen');
   assert.equal(selected.education.length, 3);
   assert.ok(selected.education.every(item => !item.college && !item.educationType));
+});
+
+test('切换简历和删除旧版后，只保留当前简历的实习顺序、日期和项目', () => {
+  const old = createResumeProfileSnapshot({
+    rawText: '', personal: {}, education: [], skills: ['旧技能'],
+    experience: [
+      { company: '甲公司（甲）', position: '实习生', startDate: '2026-03', endDate: '至今' },
+      { company: '乙公司', position: '实习生', startDate: '2025-05', endDate: '2025-08' },
+    ],
+    projects: [{ name: '旧项目' }],
+  });
+  const current = createResumeProfileSnapshot({
+    rawText: '', personal: {}, education: [], skills: [], projects: [],
+    experience: [
+      { company: '甲', position: '平台研发', startDate: '2026-03', endDate: '2026-09' },
+      { company: '丙公司', position: '研发', startDate: '2026-09', endDate: '至今' },
+    ],
+  });
+  const first = createResumeVariant(legacyResume, { id: 'old', parsedProfile: old });
+  const next = createResumeVariant({ ...legacyResume, fileData: 'Qg==' }, { id: 'new', parsedProfile: current });
+  const profile = {
+    ...old, personal: { name: '张三' }, customInformation: [], certifications: [],
+    resume: first, resumes: [first, next],
+  } as any;
+  const before = structuredClone(profile);
+  for (const source of [profile, removeResumeVariant(profile, 'old')]) {
+    const selected = buildProfileForResume(source, 'new');
+    assert.deepEqual(selected.experience, current.experience);
+    assert.deepEqual(selected.projects, []);
+    assert.deepEqual(selected.skills, []);
+    assert.equal(selected.resume, next);
+  }
+  assert.deepEqual(buildProfileForResume(profile, 'old').experience, old.experience);
+  assert.deepEqual(buildProfileForResume(profile, null).experience, old.experience);
+  assert.deepEqual(profile, before);
+});
+
+test('多版本中空白快照不继承默认学校、经历、项目、技能和评价', () => {
+  const old = createResumeProfileSnapshot({
+    rawText: '', personal: { selfEvaluation: '旧评价' }, education: [{ school: '旧大学' }], skills: ['旧技能'],
+    experience: [{ company: '甲公司', position: '实习生' }], projects: [{ name: '旧项目' }],
+  });
+  const current = createResumeProfileSnapshot({ rawText: '', personal: {}, education: [], skills: [], projects: [], experience: [] });
+  const profile = {
+    ...old, personal: { ...old.personal, name: '默认姓名' }, customInformation: [], certifications: [],
+    resumes: [
+      createResumeVariant(legacyResume, { id: 'old', parsedProfile: old }),
+      createResumeVariant({ ...legacyResume, fileName: '新版.pdf' }, { id: 'new', parsedProfile: current }),
+    ],
+  } as any;
+  profile.resumes.push(createResumeVariant({ ...legacyResume, fileName: '未解析.pdf' }, { id: 'unparsed' }));
+  for (const id of ['new', 'unparsed', 'deleted']) {
+    const selected = buildProfileForResume(profile, id);
+    assert.deepEqual(selected.education, []);
+    assert.deepEqual(selected.experience, []);
+    assert.deepEqual(selected.projects, []);
+    assert.deepEqual(selected.skills, []);
+    assert.equal(selected.personal.name, '默认姓名');
+    assert.ok(!selected.personal.selfEvaluation);
+    assert.equal(selected.resume?.fileName, profile.resumes.find((r: { id: string }) => r.id === id)?.fileName);
+  }
+});
+
+test('同公司同职位只补唯一且日期相容的记录，不能串入不同任期的内容', () => {
+  const job = { company: '甲公司', position: '实习生' };
+  const parsedProfile = createResumeProfileSnapshot({
+    rawText: '', personal: {}, education: [], skills: [], projects: [],
+    experience: [
+      { ...job, startDate: '2026-03', endDate: '2026-09' },
+      { ...job, startDate: '2025-03', endDate: '2025-06' },
+      { company: '乙公司', position: '开发', startDate: '2026-02' },
+      { position: '销售' },
+    ],
+  });
+  const profile = {
+    personal: {}, education: [], projects: [], skills: [], customInformation: [], certifications: [],
+    experience: [
+      { ...job, id: 'old', startDate: '2026-03', endDate: '至今', description: '旧描述' },
+      { ...job, id: 'manual', startDate: '2025.03', endDate: '2025.06', description: '手动补充' },
+      { id: 'a', company: '乙公司', position: '开发', startDate: '2026-02', description: '选项甲' },
+      { id: 'b', company: '乙公司', position: '开发', startDate: '2026-02', description: '选项乙' },
+      { id: 'role', position: '销售', description: '缺少公司' },
+    ],
+    resumes: [createResumeVariant(legacyResume, { id: 'new', parsedProfile })],
+  } as any;
+  const selected = buildProfileForResume(profile, 'new');
+  assert.deepEqual(selected.experience.map(row => row.description), ['', '手动补充', '', '']);
+});
+
+test('同一实习的旧快照值不回填新版空项，设置页后补的内容仍可用', () => {
+  const job = { company: '甲公司', position: '实习生', startDate: '2026-03' };
+  const old = createResumeProfileSnapshot({
+    rawText: '', experience: [{ ...job, endDate: '至今', description: '旧版描述' }],
+  });
+  const current = createResumeProfileSnapshot({ rawText: '', experience: [job] });
+  const profile = {
+    ...old, personal: {}, customInformation: [], certifications: [],
+    experience: [{ ...old.experience[0], achievements: '手动补充' }],
+    resumes: [
+      createResumeVariant(legacyResume, { id: 'old', parsedProfile: old }),
+      createResumeVariant({ ...legacyResume, fileName: '新版.pdf' }, { id: 'new', parsedProfile: current }),
+    ],
+  } as any;
+  const [selected] = buildProfileForResume(profile, 'new').experience;
+  assert.equal(selected.endDate, '');
+  assert.equal(selected.description, '');
+  assert.equal(selected.achievements, '手动补充');
+});
+
+test('删除默认简历并恢复备份后，残缺或未解析的新版不继承旧资料', () => {
+  const job = { company: '甲公司', position: '研发' };
+  const old = createResumeProfileSnapshot({
+    rawText: '', personal: { selfEvaluation: '旧评价' }, projects: [{ name: '旧项目' }], skills: ['旧技能'],
+    experience: [{ ...job, startDate: '2026-04', endDate: '至今', description: '旧描述' }, { company: '旧乙' }],
+  });
+  const first = createResumeVariant(legacyResume, { id: 'old', parsedProfile: old });
+  for (const experience of [[{ ...job, startDate: '2026-04' }], [job], [], undefined]) {
+    const parsedProfile = experience && createResumeProfileSnapshot({ rawText: '', experience });
+    const next = createResumeVariant({ ...legacyResume, fileData: 'Qg==' }, { id: 'new', parsedProfile });
+    const profile = { ...old, customInformation: [], certifications: [], resume: first, resumes: [first, next] } as any;
+    const removed = removeResumeVariant(profile, 'old');
+    const result = parseAndValidateBackup(serializeBackup(createBackupDocument({
+      userProfile: removed, llmConfig: null, settings: null,
+    }, '0.1.7')));
+    assert.ok(result.success && result.document.data.userProfile);
+    const restored = result.document.data.userProfile;
+    assert.deepEqual(restored.experience, old.experience);
+    const selected = buildProfileForResume(restored, 'new');
+    assert.deepEqual(selected.experience, parsedProfile?.experience ?? []);
+    assert.deepEqual(selected.projects, []);
+    assert.deepEqual(selected.skills, []);
+    assert.equal(selected.personal.selfEvaluation, '');
+  }
 });

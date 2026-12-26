@@ -1,4 +1,5 @@
 import type { FormControl } from './controlSemantics';
+import { isMihoyoResume } from './mihoyoDates';
 
 export type FormSection = 'personal' | 'education' | 'experience' | 'projects';
 
@@ -85,7 +86,28 @@ export function addControls(root: ParentNode): HTMLElement[] {
   return buttons;
 }
 
+export function mihoyoListSection(module: HTMLElement | null) {
+  if (!isMihoyoResume() || !module?.matches('.rfe-resume-form-pc-form-list-renderer-content')) return;
+  if (module.closest('#resume-form-edu')) return 'education';
+  if (module.closest('#resume-form-intern')) return 'experience';
+}
+
+// 米哈游的按钮文字只有模块名称，加号由图标承载。单独的同名标题不能当作添加入口。
+export function isMihoyoAddButton(button: HTMLElement, section: FormSection): boolean {
+  return mihoyoListSection(button.parentElement) === section
+    && button.matches('button[type="button"].rfe-resume-form-pc-form-list-renderer-add-btn:enabled')
+    && !button.closest('a, [aria-disabled=true], [aria-hidden=true], [role=dialog]')
+    && button.textContent?.trim() === (section === 'education' ? '教育背景' : '实习经历')
+    && !!button.querySelector('[data-icon=plus]')
+    && button.getClientRects().length > 0;
+}
+
 export function findSectionModule(section: FormSection, internship = false): HTMLElement | undefined {
+  if (isMihoyoResume() && (section === 'education' || section === 'experience')) {
+    if (section === 'experience' && !internship) return;
+    const buttons = addControls(document).filter(button => isMihoyoAddButton(button, section));
+    return buttons.length === 1 ? buttons[0].parentElement ?? undefined : undefined;
+  }
   const targets = new Set<HTMLElement>();
   for (const button of addControls(document)) {
     if (!button.getClientRects().length || !/添加|新增/.test(button.textContent || '')) continue;

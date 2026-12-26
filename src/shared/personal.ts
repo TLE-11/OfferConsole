@@ -17,6 +17,8 @@ export function normalizePoliticalStatusValue(value?: string): string {
 export function normalizeBirthDateValue(value?: string): string {
   const text = String(value || '').trim();
   if (!text) return '';
+  // 旧解析器可能把入学日期的 09 截断成 00，不能再退回到入学年份。
+  if (/^(?:19|20)\d{2}-00$/.test(text)) return '';
 
   const date = text.match(
     /(?<!\d)((?:19|20)\d{2})\s*(?:年|[.\-/])\s*(0?[1-9]|1[0-2])(?:\s*(?:月|[.\-/])\s*(0?[1-9]|[12]\d|3[01])\s*日?)?(?!\d)/,
