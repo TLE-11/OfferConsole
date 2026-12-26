@@ -38,6 +38,8 @@ export class FieldMatcher {
 
     const primary = normalize([name, id, placeholder, labelText, autocomplete].join(' '));
     const htmlType = type.toLowerCase();
+    // 附件只认文件控件，文本框也可能以 resumeInfo 开头。
+    if (htmlType === 'file') return { fieldType: FieldType.RESUME_FILE, confidence: 0.9 };
     // 问题中的“学历”“能力”以及已选选项，不能当成可以写入的资料字段。
     if (/交换生|是否交换|(?:语言|外语|英语|日语)能力|证件(?:类型|种类)|身份证类型/.test(primary)
       || /^(?:居民身份证|大学本科|大学专科|硕士研究生|博士研究生)$/.test(primary)) return unknown;
@@ -49,7 +51,6 @@ export class FieldMatcher {
     if (htmlType === 'tel' || /(?:^|\s)(?:phone|mobile|tel|telephone|cellphone)(?:$|\s)|手机|电话/.test(primary)) {
       return { fieldType: FieldType.PHONE, confidence: htmlType === 'tel' ? 1 : 0.98 };
     }
-    if (htmlType === 'file') return { fieldType: FieldType.RESUME_FILE, confidence: 0.9 };
     if (containsPattern(normalize(autocomplete), 'bday')) return { fieldType: FieldType.BIRTH_DATE, confidence: 0.98 };
 
     // 先看控件本身，只有缺少经历类型时才借用所在模块的标题。
@@ -118,7 +119,8 @@ export class FieldMatcher {
       }
       if (!work.test(context)) return unknown;
     }
-    return tied ? unknown : best;
+    // 保留附件词和普通字段的冲突保护，避免把 attachment_name 当作候选人姓名。
+    return tied || best.fieldType === FieldType.RESUME_FILE ? unknown : best;
   }
 
   static extractIdentifiers(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): {

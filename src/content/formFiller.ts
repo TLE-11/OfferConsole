@@ -6,7 +6,7 @@ import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide,
 import { clearMihoyoPeriod, fillMihoyoPeriod, isMihoyoResume, mihoyoPair, mihoyoPresent } from './mihoyoDates';
 import {
   canFillMihoyoWechat, clearMihoyoWechatType, isMihoyoDegree, mihoyoField, mihoyoIM,
-  selectMihoyoDegree, selectMihoyoWechat,
+  selectMihoyoDegree, selectMihoyoStudyForm, selectMihoyoWechat,
 } from './mihoyoResume';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
 import { canSelectResume, resumeMimeType } from './resumeUpload';
@@ -42,11 +42,13 @@ export interface FillFailure {
   fieldType: string;
   label: string;
   attemptedValue: string;
+  suggestion?: string;
   incompleteRange?: boolean;
 }
 
 const EDUCATION_FIELD_TYPES = new Set<FieldType>([
   FieldType.SCHOOL,
+  FieldType.SCHOOL_ADDRESS,
   FieldType.COLLEGE,
   FieldType.EDUCATION_TYPE,
   FieldType.MAJOR,
@@ -61,6 +63,8 @@ const EDUCATION_FIELD_TYPES = new Set<FieldType>([
 
 const EXPERIENCE_FIELD_TYPES = new Set<FieldType>([
   FieldType.COMPANY,
+  FieldType.INDUSTRY,
+  FieldType.WORK_LOCATION,
   FieldType.POSITION,
   FieldType.START_DATE,
   FieldType.END_DATE,
@@ -78,6 +82,17 @@ const PROJECT_FIELD_TYPES = new Set<FieldType>([
 ]);
 
 type UndoValue = string | boolean | number | File | null;
+const profileOnly = new Set([
+  FieldType.LAST_NAME_PINYIN, FieldType.FIRST_NAME_PINYIN, FieldType.NICKNAME, FieldType.HOMETOWN,
+  FieldType.HOMEPAGE, FieldType.PORTFOLIO_URL, FieldType.SCHOOL_ADDRESS, FieldType.INDUSTRY, FieldType.WORK_LOCATION,
+]);
+
+function webLink(value?: string) {
+  const link = value?.trim();
+  if (!link || !/^https?:\/\/[^\s]+$/i.test(link) || !URL.canParse(link)) return null;
+  const url = new URL(link);
+  return url.username || url.password ? null : link;
+}
 type RepeatedSection = Exclude<FormSection, 'personal'>;
 
 // 先给已有公司占位，再把剩余经历放到空行。明确的简称和全称均可匹配。
@@ -122,6 +137,7 @@ export class FormFiller {
   remainingRows = 0;
   remainingFields = 0;
   remainingValidation = 0;
+  readonly retainedRowReasons = new Set<string>();
   private initiallyValid = new Set<FormControl>();
   private previousValues = new Map<FormControl, { before: UndoValue; after: UndoValue }>();
   private currentFillId = Date.now();
@@ -235,6 +251,7 @@ export class FormFiller {
 
   async undoLastFill(fillId = this.lastFillId): Promise<number> {
     // 同一页的其他 frame 可能只参与了更早的填写，不能一起撤销。
+    this.retainedRowReasons.clear();
     this.remainingFields = 0;
     this.remainingValidation = 0;
     if (fillId < this.lastFillId) return 0;
@@ -370,9 +387,18 @@ export class FormFiller {
         row.dispose();
         continue;
       }
-      const owned = row.inputs.filter(unchanged);
+      const label = row.section === 'education' ? '教育经历' : '实习经历';
+      let owned: FormControl[];
       try {
-        if (!row.remove(unchanged)) continue;
+        // 联动期间仅等待原按钮重新可用。点击前重查整行，绝不再次点击或改用其他按钮。
+        if (row.section && row.removalBlocker(unchanged) === '删除按钮暂不可用') {
+          await this.waitFor(() => row.removalBlocker(unchanged) !== '删除按钮暂不可用', 480);
+        }
+        owned = row.inputs.filter(unchanged);
+        if (!row.remove(unchanged)) {
+          if (row.section) this.retainedRowReasons.add(label + '，' + (row.removalBlocker(unchanged) || '无法确认新增记录'));
+          continue;
+        }
         await row.confirmRemoval(unchanged);
       } finally {
         row.dispose();
@@ -380,6 +406,8 @@ export class FormFiller {
       if (await this.waitFor(row.gone, 800)) {
         this.remainingRows--;
         owned.forEach(input => restored.add(input));
+      } else if (row.section) {
+        this.retainedRowReasons.add(label + '，网页未移除该记录');
       }
     }
   }
@@ -481,13 +509,16 @@ export class FormFiller {
       const useSnapshot = usesResumeSnapshot(profile) && (education !== undefined || experience !== undefined || project !== undefined
         || type === FieldType.SELF_EVALUATION || type === FieldType.SKILLS);
       const imAccount = isMihoyoResume() && element.id === 'resumeInfo_imList';
-      const learned = imAccount || useSnapshot || (learnedRow && Number(learnedRow[2]) !== rowIndex)
+      const learned = imAccount || useSnapshot || profileOnly.has(type) || (learnedRow && Number(learnedRow[2]) !== rowIndex)
         ? '' : this.getLearnedValue(entry, profile);
       const value = education === -1 || experience === -1 || (imAccount && !canFillMihoyoWechat(element)) ? null
         : learned || this.getValueForField(type, profile, education, experience, project);
       if (type === FieldType.GPA && /[／/].*满分/.test(element.getAttribute('placeholder') || '')
         && !value?.includes('/')) return [];
-      return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false }];
+      const company = experience === undefined ? '' : profile.experience[experience]?.company;
+      const suggestion = !value && isMihoyoResume() && type === FieldType.INDUSTRY && /^(快手|小红书)$/.test(company || '')
+        ? '互联网' : undefined;
+      return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false, suggestion }];
     });
     // 日期必须来自同一行。已填一端的受控区间不能通过覆盖两端来补齐。
     for (const entry of plan) {
@@ -516,7 +547,7 @@ export class FormFiller {
     plan.sort((a, b) => Number(b.side === 'end') - Number(a.side === 'end'));
     const handled = new Set<FormControl>();
     const pendingMonths: Array<{ pair: HTMLInputElement[]; box: HTMLInputElement; start: string }> = [];
-    for (const { element, fieldType, value, incompleteRange } of plan) {
+    for (const { element, fieldType, value, incompleteRange, suggestion } of plan) {
       if (handled.has(element)) continue;
       if (skip?.has(element) || !element.isConnected || getLogicalControlValue(element)) continue;
       try {
@@ -557,7 +588,7 @@ export class FormFiller {
         } else if (element instanceof HTMLInputElement && element.type === 'radio' && this.isRadioGroupSatisfied(element)) {
           this.failures.delete(element);
         } else {
-          this.recordFailure(element, value || '', fieldType);
+          this.recordFailure(element, value || '', fieldType, '', false, suggestion);
         }
       } catch (error) {
         if (element.isConnected) this.recordFailure(element, value || '', fieldType);
@@ -596,6 +627,7 @@ export class FormFiller {
     fieldType: string,
     labelOverride = '',
     incompleteRange = false,
+    suggestion?: string,
   ): void {
     const root = element.getRootNode() as Document | ShadowRoot;
     const label = labelOverride
@@ -612,6 +644,7 @@ export class FormFiller {
       fieldType,
       label: getChineseFieldLabel(label || fieldType, fieldType),
       attemptedValue,
+      suggestion,
       incompleteRange,
     });
   }
@@ -749,9 +782,9 @@ export class FormFiller {
   }
 
   private getMatchedFieldType(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): FieldType {
-    const exact = mihoyoField(element);
-    if (exact) return exact;
     const identifiers = FieldMatcher.extractIdentifiers(element);
+    const exact = mihoyoField(element, identifiers);
+    if (exact) return exact;
     return FieldMatcher.matchFieldType(
       identifiers.name,
       identifiers.id,
@@ -795,7 +828,7 @@ export class FormFiller {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class', 'aria-expanded', 'aria-selected', 'value'],
+        attributeFilter: ['class', 'aria-expanded', 'aria-selected', 'value', 'disabled'],
       });
       const timer = window.setTimeout(() => finish(predicate()), timeoutMs);
     });
@@ -977,6 +1010,19 @@ export class FormFiller {
       case FieldType.NAME:
         return profile.personal.name || null;
 
+      case FieldType.LAST_NAME_PINYIN:
+        return profile.personal.lastNamePinyin || null;
+      case FieldType.FIRST_NAME_PINYIN:
+        return profile.personal.firstNamePinyin || null;
+      case FieldType.NICKNAME:
+        return profile.personal.nickname || null;
+      case FieldType.HOMETOWN:
+        return profile.personal.hometown || null;
+      case FieldType.HOMEPAGE:
+        return webLink(profile.personal.homepage);
+      case FieldType.PORTFOLIO_URL:
+        return webLink(profile.personal.portfolioUrl);
+
       case FieldType.GENDER:
         return this.normalizeGender(profile.personal.gender);
 
@@ -1003,6 +1049,9 @@ export class FormFiller {
 
       case FieldType.SCHOOL:
         return education?.school || null;
+      case FieldType.SCHOOL_ADDRESS:
+        return education?.schoolAddress?.trim()
+          || (isMihoyoResume() && education?.school.trim() === '北京邮电大学' ? '北京市' : null);
 
       case FieldType.COLLEGE:
         return education?.college || null;
@@ -1037,6 +1086,10 @@ export class FormFiller {
 
       case FieldType.COMPANY:
         return experience?.company || null;
+      case FieldType.INDUSTRY:
+        return experience?.industry || null;
+      case FieldType.WORK_LOCATION:
+        return experience?.workLocation || null;
 
       case FieldType.POSITION:
         return experience?.position || null;
@@ -1240,6 +1293,9 @@ export class FormFiller {
       return element.checked === shouldCheck;
     }
 
+    if (element.type === 'radio' && mihoyoField(element) === FieldType.EDUCATION_TYPE) {
+      return selectMihoyoStudyForm(choices, value);
+    }
     const desiredParts = value.split(/[,，、/|;；\n]+/).map(normalizeComparable).filter(Boolean);
     const matches = (choice: HTMLInputElement): boolean => {
       return desiredParts.some(part => doesChoiceMatch(choice.value, getChoiceLabel(choice), part));

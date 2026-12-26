@@ -102,13 +102,14 @@ test('V1 备份可保存多份简历的分类与原文件名', () => {
       fileType: 'pdf',
       uploadDate: '2026-09-07T00:00:00.000Z',
       parsedProfile: {
-        personal: { name: '张三' },
+        personal: { name: '张三', lastNamePinyin: 'Zhang', firstNamePinyin: 'San', homepage: 'https://example.org' },
         education: [{
-          id: 'edu-1', school: '新疆大学', college: '电气工程学院', educationType: '统招全日制',
+          id: 'edu-1', school: '新疆大学', schoolAddress: '乌鲁木齐', college: '电气工程学院', educationType: '统招全日制',
           major: '能源动力', majorCategory: '动力工程及工程热物理', degree: '硕士研究生',
           academicDegree: '硕士', startDate: '2024-09', endDate: '2027-06', gpa: '', ranking: '',
         }],
-        experience: [{ id: 'exp-1', company: '甲公司', position: '产品经理', startDate: '', endDate: '', description: '' }],
+        experience: [{ id: 'exp-1', company: '甲公司', position: '产品经理', industry: '制造业',
+          workLocation: '杭州', startDate: '', endDate: '', description: '' }],
         projects: [],
         skills: ['原型设计'],
       },
@@ -128,10 +129,30 @@ test('V1 备份可保存多份简历的分类与原文件名', () => {
   assert.equal(result.document.schemaVersion, 1);
   assert.equal(result.document.data.userProfile?.resumes?.[1]?.category, '数据岗');
   assert.equal(result.document.data.userProfile?.resumes?.[1]?.fileName, '张三-数据分析.pdf');
+  const snapshot = result.document.data.userProfile?.resumes?.[0]?.parsedProfile;
+  assert.equal(snapshot?.personal.firstNamePinyin, 'San');
+  assert.equal(snapshot?.personal.homepage, 'https://example.org');
+  assert.equal(snapshot?.education[0].schoolAddress, '乌鲁木齐');
+  assert.equal(snapshot?.experience[0].industry, '制造业');
+  assert.equal(snapshot?.experience[0].workLocation, '杭州');
   assert.equal(result.document.data.userProfile?.resumes?.[0]?.parsedProfile?.experience[0]?.position, '产品经理');
   assert.equal(result.document.data.userProfile?.resumes?.[0]?.parsedProfile?.education[0]?.college, '电气工程学院');
   assert.equal(result.document.data.userProfile?.resumes?.[0]?.parsedProfile?.education[0]?.majorCategory, '动力工程及工程热物理');
   assert.equal(createBackupSummary(result.document).hasResumeFile, true);
+});
+
+test('默认资料和独立简历中的新增字段都只接受字符串', () => {
+  for (const bad of [{ personal: { portfolioUrl: [] } }, { education: [{ schoolAddress: 1 }] },
+    { experience: [{ workLocation: {} }] }, { experience: [{ industry: true }] }]) {
+    const document = JSON.parse(validJson());
+    const profile = document.data.userProfile;
+    const parsedProfile = { personal: {}, education: [], experience: [], projects: [], skills: [], ...bad };
+    profile.resumes = [{ ...profile.resume, id: 'example', category: '测试', parsedProfile }];
+    assert.equal(parseAndValidateBackup(JSON.stringify(document)).success, false);
+    delete profile.resumes;
+    Object.assign(profile, bad);
+    assert.equal(parseAndValidateBackup(JSON.stringify(document)).success, false);
+  }
 });
 
 test('拒绝结构非法的简历独立资料', () => {

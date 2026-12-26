@@ -237,3 +237,72 @@ test('JSON 导入保留 ISO 年月、明确的至今和独立起止字段', asyn
   assert.deepEqual([...parsed.experience!, ...parsed.projects!].map(item => [item.startDate, item.endDate]),
     [['2025-09', '2026-02'], ['2026-03', '至今'], ['2024-11', '2025-02'], ['2025-04', '']]);
 });
+
+test('JSON 导入姓名拼音、链接和自我描述，保留每段教育与实习各自的地点', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  const parsed = parseResumeJSON(JSON.stringify({
+    basic: {
+      name: '张明', location: '现居城市',
+      customFields: [
+        { label: '姓全拼（拼音/英文）', value: 'Zhang' },
+        { label: '名全拼', value: 'Ming' },
+        { label: '花名/昵称', value: '小明' },
+        { label: '个人主页（B站/微博/GitHub）', value: 'https://example.org/me' },
+        { label: '作品链接', value: 'https://example.org/works' },
+        { label: '自我描述', value: '<p>喜欢开发工具</p>' },
+      ],
+    },
+    personal: { hometown: '籍贯城市' },
+    education: [
+      { school: '甲大学', educationType: '非全日制', schoolAddress: '甲地' },
+      { school: '乙大学', studyType: '全日制', schoolAddress: '乙地' },
+    ],
+    experience: [
+      { company: '甲公司', workLocation: '丙地', industry: '软件', details: '编写脚本' },
+      { company: '乙公司', workLocation: '丁地', industry: '零售', description: '整理数据' },
+    ],
+  }));
+  const p = parsed.personal!;
+  assert.deepEqual([p.name, p.lastNamePinyin, p.firstNamePinyin, p.nickname], ['张明', 'Zhang', 'Ming', '小明']);
+  assert.deepEqual([p.homepage, p.portfolioUrl], ['https://example.org/me', 'https://example.org/works']);
+  assert.deepEqual([p.hometown, p.currentAddress, p.selfEvaluation], ['籍贯城市', '现居城市', '喜欢开发工具']);
+  assert.deepEqual(parsed.education?.map(e => [e.schoolAddress, e.educationType]), [['甲地', '非全日制'], ['乙地', '全日制']]);
+  assert.deepEqual(parsed.experience?.map(e => [e.workLocation, e.industry, e.description]),
+    [['丙地', '软件', '编写脚本'], ['丁地', '零售', '整理数据']]);
+});
+
+test('JSON 兼容 personal 字段，不拿到岗时间、求职方向或现居地填其他问题', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  const personal = { name: '陈平', lastNamePinyin: 'Chen', firstNamePinyin: 'Ping', nickname: '小平',
+    homepage: 'https://example.org/p', portfolioUrl: 'https://example.org/q' };
+  const parsed = parseResumeJSON(JSON.stringify({
+    personal, basic: { location: '现居城市', customFields: [
+      { label: '到岗及实习时间', value: '随时到岗' }, { label: '求职方向', value: '后端' },
+      { label: '紧急联系人昵称', value: '小东' }, { label: '父亲籍贯', value: '其他城市' },
+    ] },
+    education: [{ school: '甲校' }], experience: [{ company: '甲单位' }],
+  }));
+  for (const [key, value] of Object.entries(personal)) assert.equal(parsed.personal?.[key], value);
+  assert.ok(!parsed.personal?.selfEvaluation && !parsed.personal?.hometown);
+  assert.ok(!parsed.education?.[0].schoolAddress && !parsed.experience?.[0].workLocation);
+  const legacy = parseResumeJSON(JSON.stringify({ basic: { customFields: [{ label: '籍贯', value: '甲地' }] } }));
+  assert.equal(legacy.personal?.hometown, '甲地');
+});
+
+test('JSON 自定义字段保留本人标签，不移除括号中的其他人身份', async () => {
+  const { parseResumeJSON } = await import('../parsers/jsonParser.ts');
+  const others = ['籍贯（父亲）', '个人主页（推荐人）', '微信（紧急联系人）', '监护人微信号',
+    '性别(母亲)', '父亲民族', '姓全拼（拼音/英文）（推荐人）', '名全拼（百度云/微盘）'];
+  const parsed = parseResumeJSON(JSON.stringify({
+    personal: { wechat: 'my_id' },
+    basic: { customFields: others.map(label => ({ label, value: '其他人' })) },
+  }));
+  assert.equal(parsed.personal?.wechat, 'my_id');
+  assert.ok(!Object.values(parsed.personal!).includes('其他人'));
+  const valid = parseResumeJSON(JSON.stringify({ basic: { customFields: [
+    { label: '微信号', value: 'my_id' }, { label: '性别', value: '女' }, { label: '民族', value: '汉族' },
+    { label: '名全拼 (拼音 / 英文)', value: 'Ming' }, { label: '作品链接（百度云/微盘）', value: 'https://example.org/work' },
+  ] } })).personal!;
+  assert.deepEqual([valid.wechat, valid.gender, valid.ethnicity, valid.firstNamePinyin, valid.portfolioUrl],
+    ['my_id', '女', '汉族', 'Ming', 'https://example.org/work']);
+});

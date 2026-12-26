@@ -7,6 +7,16 @@ function match(name: string, context = ''): FieldType {
   return FieldMatcher.matchFieldType(name, '', '', '', 'text', '', context).fieldType;
 }
 
+test('简历命名空间中的文本框不会命中附件，真正的文件控件仍可识别', () => {
+  for (const id of ['resumeInfo_nicknameList', 'resumeInfo_selfWebList', 'resumeInfo_workUrlList',
+    'resumeInfo_firstName', 'resumeInfo_lastName', 'resumeInfo_birthPlace', 'resumeInfo_misc', 'attachment_name']) {
+    assert.equal(FieldMatcher.matchFieldType('', id, '', '', 'text', '').fieldType, FieldType.UNKNOWN, id);
+    assert.equal(match(id), FieldType.UNKNOWN, id);
+  }
+  assert.equal(match('resumeInfo_email'), FieldType.EMAIL);
+  assert.equal(FieldMatcher.matchFieldType('', 'resumeInfo_file', '', '简历附件', 'file', '').fieldType, FieldType.RESUME_FILE);
+});
+
 test('字段匹配使用词边界，避免通用 id/job/contact 子串误判', () => {
   assert.equal(match('contactEmail'), FieldType.EMAIL);
   assert.equal(match('candidate_id'), FieldType.UNKNOWN);

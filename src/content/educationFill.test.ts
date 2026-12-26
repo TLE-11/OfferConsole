@@ -8,6 +8,7 @@ import { fusionSelection } from './controlSemantics.ts';
 import { monthPair, setMonthRange } from './monthRange.ts';
 import { withReplyDeadline } from '../shared/message.ts';
 import { FormFiller, companyOrder } from './formFiller.ts';
+import { withNamePinyin } from '../background/namePinyin.ts';
 
 // 只模拟读取表单所需的 DOM。写入操作由浏览器冒烟测试覆盖。
 class Input {
@@ -45,6 +46,80 @@ function card(title: string, ...types: FieldType[]): DetectedField[] {
 function profile(...education: Partial<UserProfile['education'][number]>[]): UserProfile {
   return normalizeUserProfile({ education } as UserProfile);
 }
+
+test('拼音拆分支持复姓，多音字需要额外依据，手填拼写始终保留', () => {
+  const data = profile();
+  data.personal.name = '欧阳明';
+  assert.equal(withNamePinyin(data).personal.lastNamePinyin, 'Ouyang');
+  assert.equal(withNamePinyin(data).personal.firstNamePinyin, 'Ming');
+  assert.equal(data.personal.lastNamePinyin, undefined);
+  data.personal.name = '张小强';
+  assert.equal(withNamePinyin(data).personal.firstNamePinyin, undefined);
+  data.personal.email = 'zhang.xiaoqiang_12@example.org';
+  assert.equal(withNamePinyin(data).personal.firstNamePinyin, 'Xiaoqiang');
+  data.personal.firstNamePinyin = 'Alex';
+  assert.equal(withNamePinyin(data).personal.firstNamePinyin, 'Alex');
+  assert.equal(withNamePinyin(data).personal.lastNamePinyin, undefined);
+});
+
+test('个人信息各取独立的值，不把主页、昵称、拼音或自我描述当成姓名和简历附件', () => {
+  const fields = card('基本信息', FieldType.LAST_NAME_PINYIN, FieldType.FIRST_NAME_PINYIN, FieldType.NICKNAME,
+    FieldType.HOMETOWN, FieldType.HOMEPAGE, FieldType.PORTFOLIO_URL, FieldType.SELF_EVALUATION);
+  const data = profile();
+  Object.assign(data.personal, {
+    name: '张明', lastNamePinyin: 'Zhang', firstNamePinyin: 'Ming', nickname: '星星', hometown: '四川省成都市',
+    homepage: 'https://example.com', portfolioUrl: 'https://example.org/demo', selfEvaluation: '我的介绍',
+  });
+  const preview = () => new FormFiller().buildFillPreview(fields, data).map(item => item.value);
+  assert.deepEqual(preview(), ['Zhang', 'Ming', '星星', '四川省成都市', 'https://example.com', 'https://example.org/demo', '我的介绍']);
+  data.personal.homepage = 'javascript:alert(1)';
+  data.personal.portfolioUrl = '不是链接';
+  assert.deepEqual(preview(), ['Zhang', 'Ming', '星星', '四川省成都市', '我的介绍']);
+});
+
+test('两所学校和两家公司按已有行反序回填，工作地点不借用总部或另一段经历', () => {
+  const data = profile({ school: '甲大学', schoolAddress: '上海市' }, { school: '乙大学', schoolAddress: '广州市' });
+  const edu = (name: string) => {
+    const fields = card('教育经历', FieldType.SCHOOL, FieldType.SCHOOL_ADDRESS);
+    fields[0].element.value = name;
+    return fields;
+  };
+  data.experience = ['甲公司', '乙公司'].map((company, i) => ({
+    id: String(i), company, position: '研发', startDate: '', endDate: '', description: '',
+    industry: i ? '零售' : '物流', workLocation: i ? '杭州市' : '',
+  }));
+  const job = (name: string) => {
+    const fields = card('实习经历', FieldType.COMPANY, FieldType.INDUSTRY, FieldType.WORK_LOCATION);
+    fields[0].element.value = name;
+    return fields;
+  };
+  const fields = [...edu('乙大学'), ...edu('甲大学'), ...job('乙公司'), ...job('甲公司')];
+  const filler = new FormFiller();
+  assert.deepEqual(filler.buildFillPreview(fields, data).map(item => item.value),
+    ['广州市', '上海市', '零售', '杭州市', '物流']);
+  fields[1].element.value = '已有校区';
+  fields[4].element.value = '另一家公司';
+  assert.deepEqual(filler.buildFillPreview(fields, data).map(item => item.value), ['上海市', '物流']);
+});
+
+test('米哈游只推断有依据的学校所在地，行业建议不会自动写入，工作地点须明确', t => {
+  Object.assign(globalThis, { location: new URL('https://jobs.mihoyo.com/#/campus/resume/position/edit/123') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const preview = (fields: DetectedField[], data: UserProfile) =>
+    new FormFiller().buildFillPreview(fields, data).map(item => item.value);
+  const education = profile({ school: '北京邮电大学' }, { school: '乙大学' });
+  const schools = [...card('教育经历', FieldType.SCHOOL_ADDRESS), ...card('教育经历', FieldType.SCHOOL_ADDRESS)];
+  assert.deepEqual(preview(schools, education), ['北京市']);
+  education.education[1].schoolAddress = '南京市';
+  assert.deepEqual(preview(schools, education), ['北京市', '南京市']);
+
+  const internship = profile();
+  internship.experience = [{ id: 'a', company: '快手', position: '实习', startDate: '', endDate: '', description: '' }];
+  const job = card('实习经历', FieldType.INDUSTRY, FieldType.WORK_LOCATION);
+  assert.deepEqual(preview(job, internship), []);
+  internship.experience[0].workLocation = '上海市';
+  assert.deepEqual(preview(job, internship), ['上海市']);
+});
 
 test('选中简历时，曾补录的旧公司名和旧结束月不覆盖当前快照', () => {
   const fields = card('实习经历', FieldType.COMPANY, FieldType.END_DATE);

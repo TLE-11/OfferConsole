@@ -21,6 +21,11 @@ export interface CustomInformation {
 
 export interface PersonalInfo {
   name: string;
+  lastNamePinyin?: string;
+  firstNamePinyin?: string;
+  nickname?: string;
+  homepage?: string;
+  portfolioUrl?: string;
   gender: string;
   birthDate: string;
   phone: string;
@@ -37,6 +42,7 @@ export interface PersonalInfo {
 export interface EducationInfo {
   id: string;
   school: string;
+  schoolAddress?: string;
   college?: string;
   educationType?: string;
   major: string;
@@ -55,6 +61,8 @@ export interface EducationInfo {
 export interface ExperienceInfo {
   id: string;
   company: string;
+  industry?: string;
+  workLocation?: string;
   position: string;
   startDate: string;
   endDate: string;
@@ -334,7 +342,7 @@ export interface VisualRegionFillMappingResult {
 
 // 消息类型定义
 export type Message =
-  | { type: 'GET_USER_PROFILE'; payload?: null }
+  | { type: 'GET_USER_PROFILE'; payload?: { withNamePinyin: true; resumeId?: string | null } | null }
   | { type: 'SAVE_USER_PROFILE'; payload: UserProfile }
   | { type: 'PARSE_RESUME'; payload: { file: string; fileType: string; fileName: string; category?: string; rawText?: string; allowRawResume?: boolean } }
   | { type: 'FILL_FORM'; payload?: { reusePreview?: boolean; resumeId?: string | null; allowResume?: boolean; fillId?: number } | null }
@@ -456,6 +464,12 @@ export interface FillPreviewItem {
 // 字段类型枚举
 export enum FieldType {
   NAME = 'name',
+  LAST_NAME_PINYIN = 'lastNamePinyin',
+  FIRST_NAME_PINYIN = 'firstNamePinyin',
+  NICKNAME = 'nickname',
+  HOMETOWN = 'hometown',
+  HOMEPAGE = 'homepage',
+  PORTFOLIO_URL = 'portfolioUrl',
   GENDER = 'gender',
   BIRTH_DATE = 'birthDate',
   PHONE = 'phone',
@@ -464,6 +478,7 @@ export enum FieldType {
   ID_CARD = 'idCard',
   POLITICAL_STATUS = 'politicalStatus',
   SCHOOL = 'school',
+  SCHOOL_ADDRESS = 'schoolAddress',
   COLLEGE = 'college',
   EDUCATION_TYPE = 'educationType',
   MAJOR = 'major',
@@ -476,6 +491,8 @@ export enum FieldType {
   EDUCATION_START_DATE = 'educationStartDate',
   GRADUATION_DATE = 'graduationDate',
   COMPANY = 'company',
+  INDUSTRY = 'industry',
+  WORK_LOCATION = 'workLocation',
   POSITION = 'position',
   START_DATE = 'startDate',
   END_DATE = 'endDate',

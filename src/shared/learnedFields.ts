@@ -33,6 +33,11 @@ export function updateLearnedFieldStore(
 
 const PERSONAL_FIELD_PATHS: Record<string, keyof PersonalInfo> = {
   name: 'name',
+  lastNamePinyin: 'lastNamePinyin',
+  firstNamePinyin: 'firstNamePinyin',
+  nickname: 'nickname',
+  homepage: 'homepage',
+  portfolioUrl: 'portfolioUrl',
   gender: 'gender',
   birthDate: 'birthDate',
   phone: 'phone',

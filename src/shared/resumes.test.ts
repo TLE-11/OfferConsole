@@ -309,6 +309,48 @@ test('切换简历时不能跨学校、跨学历或按序号补入另一段经�
   assert.ok(selected.education.every(item => !item.college && !item.educationType));
 });
 
+test('同校同学历的专业、入学月或毕业月冲突时，不沿用旧记录的日期、学习形式和校区', () => {
+  const base = { school: '甲大学', degree: '本科', major: '计算机', startDate: '2020-09', endDate: '2024-06' };
+  const old = createResumeProfileSnapshot({
+    rawText: '', education: [{ ...base, schoolAddress: '甲市', educationType: '全日制' }],
+  });
+  for (const row of [
+    { ...base, major: '金融', endDate: '' },
+    { ...base, startDate: '2021-09', endDate: '' },
+    { ...base, endDate: '2025-06', startDate: '' },
+  ]) {
+    const current = createResumeProfileSnapshot({ rawText: '', education: [row] });
+    const profile = {
+      ...old, customInformation: [], certifications: [],
+      resumes: [
+        createResumeVariant(legacyResume, { id: 'old', parsedProfile: old }),
+        createResumeVariant({ ...legacyResume, fileName: '新版.pdf' }, { id: 'new', parsedProfile: current }),
+      ],
+    } as any;
+    for (const resumes of [profile.resumes, profile.resumes.slice(1)]) {
+      assert.deepEqual(buildProfileForResume({ ...profile, resumes }, 'new').education, current.education);
+    }
+  }
+});
+
+test('同一教育经历日期格式不同仍可补录，一个旧记录对应多条新记录则保持空白', () => {
+  const school = { school: '甲大学', degree: '本科', major: '通信工程' };
+  const row = { ...school, startDate: '2020年9月', endDate: '2024.06' };
+  function choose(education: typeof row[]) {
+    const parsedProfile = createResumeProfileSnapshot({ rawText: '', education });
+    const profile = {
+      ...parsedProfile, customInformation: [], certifications: [],
+      education: [{ ...school, startDate: '2020-09', endDate: '2024-06', educationType: '全日制', schoolAddress: '甲市' }],
+      resumes: [createResumeVariant(legacyResume, { id: 'new', parsedProfile })],
+    } as any;
+    return buildProfileForResume(profile, 'new').education;
+  }
+  const [selected] = choose([row]);
+  assert.equal(selected.educationType, '全日制');
+  assert.equal(selected.schoolAddress, '甲市');
+  assert.ok(choose([row, { ...row, major: '' }]).every(s => !s.educationType && !s.schoolAddress));
+});
+
 test('切换简历和删除旧版后，只保留当前简历的实习顺序、日期和项目', () => {
   const old = createResumeProfileSnapshot({
     rawText: '', personal: {}, education: [], skills: ['旧技能'],
@@ -414,6 +456,35 @@ test('同一实习的旧快照值不回填新版空项，设置页后补的内�
   assert.equal(selected.endDate, '');
   assert.equal(selected.description, '');
   assert.equal(selected.achievements, '手动补充');
+});
+
+test('当前版本的校区、行业、工作地点及链接分开保留，空值不继承其他快照', () => {
+  const job = { company: '甲公司', position: '开发', startDate: '2026-01' };
+  const education = { school: '甲大学', degree: '本科' };
+  const old = createResumeProfileSnapshot({
+    rawText: '', personal: { homepage: 'https://old.example.org', portfolioUrl: 'https://old.example.org/work' },
+    education: [{ ...education, schoolAddress: '甲市' }],
+    experience: [{ ...job, industry: '制造业', workLocation: '甲市' }],
+  });
+  const next = createResumeProfileSnapshot({
+    rawText: '', personal: { portfolioUrl: 'https://new.example.org/work' },
+    education: [education], experience: [{ ...job, industry: '互联网' }],
+  });
+  const profile = {
+    ...old, customInformation: [], certifications: [],
+    resumes: [
+      createResumeVariant(legacyResume, { id: 'old', parsedProfile: old }),
+      createResumeVariant({ ...legacyResume, fileName: '新版.pdf' }, { id: 'new', parsedProfile: next }),
+    ],
+  } as any;
+  for (const source of [profile, removeResumeVariant(profile, 'old')]) {
+    const selected = buildProfileForResume(source, 'new');
+    assert.equal(selected.experience[0].industry, '互联网');
+    assert.ok(!selected.experience[0].workLocation);
+    assert.ok(!selected.education[0].schoolAddress);
+    assert.equal(selected.personal.portfolioUrl, 'https://new.example.org/work');
+    assert.ok(!selected.personal.homepage);
+  }
 });
 
 test('删除默认简历并恢复备份后，残缺或未解析的新版不继承旧资料', () => {

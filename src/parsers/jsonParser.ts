@@ -1,4 +1,4 @@
-import type { ParsedResumeData } from '../shared/types';
+import type { ParsedResumeData, PersonalInfo } from '../shared/types';
 
 /**
  * 简历 JSON 解析器
@@ -43,6 +43,23 @@ function firstLine(text: string): string {
 /** 中共党员等政治面貌关键词，用于从 employementStatus 中识别 */
 const POLITICAL_KEYWORDS = ['中共党员', '预备党员', '共青团员', '群众', '党员'];
 
+function text(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+const profileLabels = new Map<string, keyof PersonalInfo>([
+  ['姓全拼', 'lastNamePinyin'], ['姓氏拼音', 'lastNamePinyin'], ['姓拼音', 'lastNamePinyin'],
+  ['名全拼', 'firstNamePinyin'], ['名字拼音', 'firstNamePinyin'], ['名拼音', 'firstNamePinyin'],
+  ['姓全拼(拼音/英文)', 'lastNamePinyin'], ['名全拼(拼音/英文)', 'firstNamePinyin'],
+  ['微信', 'wechat'], ['微信号', 'wechat'], ['电话/微信', 'wechat'], ['手机/微信', 'wechat'],
+  ['性别', 'gender'], ['民族', 'ethnicity'],
+  ['昵称', 'nickname'], ['花名', 'nickname'], ['花名/昵称', 'nickname'],
+  ['籍贯', 'hometown'], ['本人籍贯', 'hometown'], ['籍贯所在地', 'hometown'],
+  ['个人主页', 'homepage'], ['作品链接', 'portfolioUrl'],
+  ['个人主页(B站/微博/GitHub)', 'homepage'], ['作品链接(百度云/微盘)', 'portfolioUrl'],
+  ['自我评价', 'selfEvaluation'], ['自我描述', 'selfEvaluation'],
+]);
+
 export function parseResumeJSON(jsonText: string): ParsedResumeData {
   let data: any;
   try {
@@ -56,37 +73,42 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
   }
 
   const basic = data.basic ?? {};
+  const info = data.personal ?? {};
   const status: string = basic.employementStatus ?? '';
 
   const personal: ParsedResumeData['personal'] = {
-    name: basic.name || '',
-    birthDate: basic.birthDate || '',
-    phone: basic.phone || '',
-    email: basic.email || '',
-    currentAddress: basic.location || '',
+    name: basic.name || text(info.name),
+    birthDate: basic.birthDate || text(info.birthDate),
+    phone: basic.phone || text(info.phone),
+    email: basic.email || text(info.email),
+    currentAddress: basic.location || text(info.currentAddress),
     selfEvaluation: stripHtml(
       basic.selfEvaluation ||
       basic.summary ||
       data.selfEvaluation ||
       data.selfEvaluationContent ||
-      ''
+      text(info.selfEvaluation)
     ),
   };
+
+  for (const key of ['lastNamePinyin', 'firstNamePinyin', 'nickname', 'homepage', 'portfolioUrl',
+    'hometown', 'wechat', 'gender', 'ethnicity'] as const) {
+    const value = text(basic[key]) || text(info[key]);
+    if (value) personal[key] = value;
+  }
 
   // employementStatus 在该编辑器中常被用来填政治面貌
   if (POLITICAL_KEYWORDS.some(k => status.includes(k))) {
     personal.politicalStatus = status;
   }
 
-  // 自定义字段可能包含微信、籍贯等信息
-  for (const field of basic.customFields ?? []) {
-    const label: string = field?.label ?? '';
-    const value: string = field?.value ?? '';
-    if (!value) continue;
-    if (label.includes('微信')) personal.wechat = value;
-    else if (label.includes('籍贯')) personal.hometown = value;
-    else if (label.includes('性别')) personal.gender = value;
-    else if (label.includes('民族')) personal.ethnicity = value;
+  // 只匹配完整标签。括号可能标明资料属于父母、推荐人或紧急联系人。
+  for (const field of Array.isArray(basic.customFields) ? basic.customFields : []) {
+    const label = text(field?.label).normalize('NFKC').replace(/\s+/g, '');
+    const key = profileLabels.get(label);
+    const value = text(field?.value);
+    if (!key || !value || personal[key]) continue;
+    personal[key] = key === 'selfEvaluation' ? stripHtml(value) : value;
   }
 
   // 注意：不按 visible 过滤。visible=false 只表示该条目在简历排版中被隐藏，
@@ -95,6 +117,7 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
     .map((e: any) => ({
       id: e.id || crypto.randomUUID(),
       school: e.school || '',
+      schoolAddress: text(e.schoolAddress),
       college: e.college || e.department || '',
       educationType: e.educationType || e.studyType || '',
       major: e.major || '',
@@ -111,10 +134,12 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
       return {
         id: e.id || crypto.randomUUID(),
         company: e.company || '',
+        industry: text(e.industry),
+        workLocation: text(e.workLocation),
         position: e.position || '',
         startDate,
         endDate,
-        description: stripHtml(e.details || ''),
+        description: stripHtml(e.details || text(e.description)),
       };
     });
 

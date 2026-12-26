@@ -285,6 +285,20 @@ function App() {
     });
   };
 
+  const personalInput = (field: keyof PersonalInfo, label: string, placeholder: string, type = 'text') => (
+    <div style={styles.formGroup}>
+      <label style={styles.label} htmlFor={field}>{label}</label>
+      <input
+        id={field}
+        type={type}
+        value={profile.personal[field] || ''}
+        onChange={e => handlePersonalChange(field, e.target.value)}
+        style={styles.input}
+        placeholder={placeholder}
+      />
+    </div>
+  );
+
   const addCustomInformation = () => {
     const item: CustomInformation = {
       id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -565,15 +579,14 @@ function App() {
             <div className="options-form">
               <h2 className="section-title">个人基本信息</h2>
 
-              <div style={styles.formGroup}>
-                <label style={styles.label}>姓名 *</label>
-                <input
-                  type="text"
-                  value={profile.personal.name || ''}
-                  onChange={(e) => handlePersonalChange('name', e.target.value)}
-                  style={styles.input}
-                  placeholder="请输入姓名"
-                />
+              <div style={styles.formRow}>
+                {personalInput('name', '姓名 *', '请输入姓名')}
+                {personalInput('nickname', '花名 / 昵称', '可留空')}
+              </div>
+
+              <div style={styles.formRow}>
+                {personalInput('lastNamePinyin', '姓全拼（拼音/英文）', '如 Zhang')}
+                {personalInput('firstNamePinyin', '名全拼（拼音/英文）', '如 Xiaoming')}
               </div>
 
               <div style={styles.formRow}>
@@ -662,6 +675,11 @@ function App() {
                   style={styles.input}
                   placeholder="请输入微信号"
                 />
+              </div>
+
+              <div style={styles.formRow}>
+                {personalInput('homepage', '个人主页', '如 GitHub 主页链接', 'url')}
+                {personalInput('portfolioUrl', '作品链接', '如作品集或网盘分享链接', 'url')}
               </div>
 
               <div style={styles.formRow}>
