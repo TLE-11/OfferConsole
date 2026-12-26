@@ -165,7 +165,7 @@ export class FormDetector {
       if (mtRange || section && section !== 'personal') confidence = 1;
     }
 
-    const exact = mihoyoField(element);
+    const exact = mihoyoField(element, identifiers);
     if (exact) {
       fieldType = exact;
       confidence = 1;

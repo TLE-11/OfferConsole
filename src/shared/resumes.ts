@@ -34,6 +34,7 @@ function normalizeEducation(
   return {
     id: value.id || `resume-edu-${index + 1}`,
     school: value.school || '',
+    ...(value.schoolAddress ? { schoolAddress: value.schoolAddress } : {}),
     college: value.college || '',
     educationType: value.educationType || '',
     major: value.major || '',
@@ -63,27 +64,32 @@ function normalizeEducationLevel(degree?: string): string {
   return value;
 }
 
+function sameEducation(left: EducationInfo, right: EducationInfo): boolean {
+  const school = normalizeRecordKeyPart(left.school);
+  if (!school || school !== normalizeRecordKeyPart(right.school)) return false;
+  const level = normalizeEducationLevel(left.degree);
+  const otherLevel = normalizeEducationLevel(right.degree);
+  if (level && otherLevel && level !== otherLevel) return false;
+  const major = normalizeRecordKeyPart(left.major);
+  const otherMajor = normalizeRecordKeyPart(right.major);
+  if (major && otherMajor && major !== otherMajor) return false;
+  return compatibleDates(left, right);
+}
+
 function mergeEducationWithFallback(
   selectedEducation: EducationInfo[],
-  fallbackEducation: EducationInfo[],
+  profile: UserProfile,
+  otherResumes: ResumeVariant[],
 ): EducationInfo[] {
-  const used = new Set<EducationInfo>();
+  if (profile.resumeSourceRemoved) return selectedEducation;
+  const oldEducation = otherResumes.flatMap(resume => resume.parsedProfile?.education || []);
   return selectedEducation.map(selected => {
-    const school = normalizeRecordKeyPart(selected.school);
-    const selectedLevel = normalizeEducationLevel(selected.degree);
-    const matches = fallbackEducation.filter(item => {
-      const otherSchool = normalizeRecordKeyPart(item.school);
-      const otherLevel = normalizeEducationLevel(item.degree);
-      if (school && otherSchool && school !== otherSchool) return false;
-      if (selectedLevel && otherLevel && selectedLevel !== otherLevel) return false;
-      return Boolean((school && otherSchool) || (selectedLevel && otherLevel));
-    });
-    // 只有唯一且不冲突的记录才可补全，避免其他学校、其他学历的学院和学习形式串入。
-    if (matches.length !== 1 || used.has(matches[0])) return selected;
+    // 同校同学历也会有不同专业、校区和就读时间。要求双向唯一，不按顺序占用旧记录。
+    const matches = profile.education.filter(item => sameEducation(selected, item));
+    if (matches.length !== 1) return selected;
     const [fallback] = matches;
-    used.add(fallback);
-
-    return supplementRecord(selected, fallback);
+    if (selectedEducation.filter(row => sameEducation(row, fallback)).length !== 1) return selected;
+    return supplementRecord(selected, fallback, oldEducation.filter(row => sameEducation(row, fallback)));
   });
 }
 
@@ -114,7 +120,11 @@ function sameExperience(left: ExperienceInfo, right: ExperienceInfo): boolean {
   if (!company || !position || company !== normalizeRecordKeyPart(right.company)
     || position !== normalizeRecordKeyPart(right.position)) return false;
 
-  // 同一公司、同一岗位也可能有多段任期。有任一端冲突就不借用另一段的描述或日期。
+  return compatibleDates(left, right);
+}
+
+// 已知的任一端冲突就不借用另一段的资料，允许年月格式差异。
+function compatibleDates(left: EducationInfo | ExperienceInfo, right: EducationInfo | ExperienceInfo): boolean {
   return (['startDate', 'endDate'] as const).every(key => {
     const a = left[key]?.trim();
     const b = right[key]?.trim();
@@ -173,6 +183,8 @@ function normalizeExperience(
   return {
     id: value.id || `resume-exp-${index + 1}`,
     company: value.company || '',
+    ...(value.industry ? { industry: value.industry } : {}),
+    ...(value.workLocation ? { workLocation: value.workLocation } : {}),
     position: value.position || '',
     startDate: value.startDate || '',
     endDate: value.endDate || '',
@@ -292,17 +304,24 @@ export function buildProfileForResume(
     Object.entries(profile.personal)
       .filter(([key, value]) => key !== 'selfEvaluation' && typeof value === 'string' && value.trim()),
   );
+  const personal = {
+    ...profile.personal,
+    selfEvaluation: allowFallback ? profile.personal.selfEvaluation : '',
+    ...parsedPersonal,
+    ...globalPersonal,
+  };
+  // 主页和作品可能面向不同岗位。保留用户手填的通用链接，隔离旧版带来的默认值。
+  for (const key of ['homepage', 'portfolioUrl'] as const) {
+    if (snapshot.personal[key]?.trim()) personal[key] = snapshot.personal[key];
+    else if (profile.resumeSourceRemoved || otherResumes.some(r => r.parsedProfile?.personal[key] === personal[key])) {
+      delete personal[key];
+    }
+  }
   return {
     ...profile,
-    // 姓名、日期和联系方式等公共资料必须跟随设置页；自我评价仍可随简历版本切换。
-    personal: {
-      ...profile.personal,
-      selfEvaluation: allowFallback ? profile.personal.selfEvaluation : '',
-      ...parsedPersonal,
-      ...globalPersonal,
-    },
+    personal,
     education: useSingleResumeDefaults && !snapshot.education.length
-      ? profile.education : mergeEducationWithFallback(snapshot.education, profile.education),
+      ? profile.education : mergeEducationWithFallback(snapshot.education, profile, otherResumes),
     experience: allowFallback ? profile.experience : mergeExperiences(experience, profile, otherResumes),
     projects: allowFallback ? profile.projects : projects,
     skills: allowFallback && !snapshot.skills.some(skill => skill.trim()) ? profile.skills : snapshot.skills,

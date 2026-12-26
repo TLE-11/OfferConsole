@@ -1,19 +1,35 @@
 import { FieldType } from '../shared/types';
-import { getLogicalControlValue, type FormControl } from './controlSemantics';
+import { FieldMatcher } from '../utils/fieldMatcher';
+import { getChoiceLabel, getLogicalControlValue, normalizeComparable, type FormControl } from './controlSemantics';
 import { isMihoyoResume, mihoyoPair, mihoyoPresent } from './mihoyoDates';
 
+const personal = new Map([
+  ['resumeInfo_imList', FieldType.WECHAT],
+  ['resumeInfo_lastName', FieldType.LAST_NAME_PINYIN], ['resumeInfo_firstName', FieldType.FIRST_NAME_PINYIN],
+  ['resumeInfo_nicknameList', FieldType.NICKNAME], ['resumeInfo_birthPlace', FieldType.HOMETOWN],
+  ['resumeInfo_selfWebList', FieldType.HOMEPAGE], ['resumeInfo_workUrlList', FieldType.PORTFOLIO_URL],
+  ['resumeInfo_personalDesc', FieldType.SELF_EVALUATION],
+]);
 const education = new Map([
   ['schoolName', FieldType.SCHOOL], ['college', FieldType.COLLEGE],
   ['major', FieldType.MAJOR], ['degree', FieldType.DEGREE],
+  ['schoolAddress', FieldType.SCHOOL_ADDRESS],
 ]);
 const internship = new Map([
   ['companyName', FieldType.COMPANY], ['jobTitle', FieldType.POSITION], ['summary', FieldType.DESCRIPTION],
+  ['industry', FieldType.INDUSTRY], ['companyAddress', FieldType.WORK_LOCATION],
 ]);
 
 // 一行内的学校所在地、所在行业和工作地点不能按相邻的学校或公司名匹配。
-export function mihoyoField(element: FormControl) {
+export function mihoyoField(element: FormControl, identifiers?: ReturnType<typeof FieldMatcher.extractIdentifiers>) {
   if (!isMihoyoResume()) return;
-  if (element.id === 'resumeInfo_imList') return FieldType.WECHAT;
+  if (identifiers) {
+    const { name, id, placeholder, labelText, autocomplete, contextText } = identifiers;
+    if (FieldMatcher.isVerificationCode(name, id, placeholder, labelText, autocomplete)
+      || FieldMatcher.isThirdPartyContact(name, id, placeholder, labelText, contextText)) return FieldType.UNKNOWN;
+  }
+  const known = personal.get(element.id);
+  if (known) return known;
   const edu = element.closest('#resume-form-edu');
   if (!edu && !element.closest('#resume-form-intern')) return;
   const pair = mihoyoPair(element);
@@ -40,6 +56,14 @@ export function isMihoyoAuxiliary(element: FormControl) {
   if (!pair) return false;
   const box = mihoyoPresent(pair);
   return element === box || (element === pair[1] && !!box?.checked);
+}
+
+export function selectMihoyoStudyForm(choices: HTMLInputElement[], value: string) {
+  const form = (text: string) => normalizeComparable(text).replace(/^统招(?=(?:非)?全日制$)/, '');
+  const exact = choices.filter(choice => form(getChoiceLabel(choice)) === form(value));
+  if (exact.length !== 1 || exact[0].disabled || choices.some(choice => choice.checked)) return false;
+  exact[0].click();
+  return exact[0].checked;
 }
 
 export function isMihoyoDegree(input: HTMLInputElement) {

@@ -85,6 +85,17 @@ export function EducationSection({ items, onChange }: Props) {
               />
             </div>
             <div style={styles.group}>
+              <label style={styles.label} htmlFor={`schoolAddress-${index}`}>学校所在地</label>
+              <input
+                id={`schoolAddress-${index}`}
+                type="text"
+                value={item.schoolAddress || ''}
+                onChange={e => update(index, 'schoolAddress', e.target.value)}
+                style={styles.input}
+                placeholder="实际就读城市"
+              />
+            </div>
+            <div style={styles.group}>
               <label style={styles.label}>学院</label>
               <input
                 type="text"
@@ -126,6 +137,8 @@ export function EducationSection({ items, onChange }: Props) {
               >
                 <option value="">请选择</option>
                 <option value="海外及港澳台">海外及港澳台</option>
+                <option value="全日制">全日制</option>
+                <option value="非全日制">非全日制</option>
                 <option value="统招全日制">统招全日制</option>
                 <option value="统招非全日制">统招非全日制</option>
                 <option value="自考">自考</option>

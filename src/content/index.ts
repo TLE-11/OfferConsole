@@ -20,6 +20,7 @@ import { runProgressiveFill } from './progressiveFill.ts';
 import { findCustomInformationValue } from '../shared/learnedFields.ts';
 import { getChineseFieldLabel } from '../shared/fieldLabels.ts';
 import { detectProblemFromPage } from '../shared/problemDetector.ts';
+import { FieldType } from '../shared/types';
 import { buildProfileForResume, resolveResumeSelection, usesResumeSnapshot } from '../shared/resumes.ts';
 import type {
   DetectedField,
@@ -89,6 +90,13 @@ let lastFocusedControl:
   | null = null;
 
 let infoOverlayController: ReturnType<typeof createInfoOverlayController>;
+
+function getProfileForFill(resumeId?: string | null) {
+  return sendRuntimeMessage<UserProfile>({
+    type: 'GET_USER_PROFILE',
+    payload: isMihoyoResume() ? { withNamePinyin: true, resumeId } : null,
+  });
+}
 
 async function getLearnedFieldValues(): Promise<Record<string, LearnedFieldValue>> {
   const response = await sendRuntimeMessage<Record<string, LearnedFieldValue>>({
@@ -191,9 +199,7 @@ async function handleAIPageFill(resumeId?: string | null, allowResume = true, fi
   });
 
   try {
-    const response = await sendRuntimeMessage<UserProfile>({
-      type: 'GET_USER_PROFILE',
-    });
+    const response = await getProfileForFill(resumeId);
     if (!response.success || !response.data) {
       throw new Error('请先在插件选项页面中设置个人信息');
     }
@@ -338,7 +344,7 @@ async function fillLocalFields(profile: UserProfile, fillId?: number, shouldCont
 }
 
 async function fillSection(resumeId?: string | null, allowResume = true, fillId?: number): Promise<FillResult> {
-  const response = await sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' });
+  const response = await getProfileForFill(resumeId);
   if (!response.success || !response.data) throw new Error(response.error || '请先保存个人资料');
   const profile = buildProfileForResume(response.data, resumeId);
   const unmatched = await fillLocalFields(profile, fillId);
@@ -858,7 +864,7 @@ function showFailureReview(failures: FillFailure[]): void {
   panel.style.cssText = 'width:100%;max-height:min(680px,calc(100vh - 36px));display:flex;flex-direction:column;overflow:hidden;border:1px solid #9fded0;border-radius:18px 18px 18px 6px;background:#f8fffd;color:#0b2630;box-shadow:0 24px 70px rgba(7,59,76,.28);font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;';
   header.style.cssText = 'padding:16px 18px 14px;background:linear-gradient(135deg,#073b4c,#0f766e);color:#fff;';
   title.style.cssText = 'display:block;font-size:16px;line-height:1.3;';
-  subtitle.textContent = '补充缺失答案后会保存，下次优先填写；也可以纠正 AI 的字段理解。';
+  subtitle.textContent = '选择“填写并记住”可保存答案。“仅填本项”只用于当前这条经历。';
   subtitle.style.cssText = 'display:block;margin-top:5px;color:rgba(255,255,255,.72);font-size:12px;';
   list.style.cssText = 'display:grid;gap:10px;padding:12px;overflow:auto;';
   skipAll.type = 'button';
@@ -895,6 +901,8 @@ function showFailureReview(failures: FillFailure[]): void {
     label.style.cssText = 'margin-bottom:7px;font-weight:700;color:#163b43;';
     reason.textContent = failure.incompleteRange
       ? '请在网页上补全这段经历的起止时间，插件已保留原值。'
+      : failure.suggestion
+      ? '根据当前实习单位推荐“' + failure.suggestion + '”，确认后才会填写。'
       : failure.attemptedValue
       ? `已尝试“${failure.attemptedValue.slice(0, 80)}”，但网页没有接受。`
       : '个人资料中没有找到这个问题的答案，请补充。';
@@ -912,7 +920,7 @@ function showFailureReview(failures: FillFailure[]): void {
       }
       input.value = options.includes(failure.attemptedValue) ? failure.attemptedValue : '';
     } else {
-      input.value = failure.attemptedValue;
+      input.value = failure.attemptedValue || failure.suggestion || '';
       input.placeholder = `请输入“${failure.label || '该字段'}”的答案`;
       const sourceType = failure.element instanceof HTMLInputElement ? failure.element.type : '';
       input.type = sourceType === 'date' || sourceType === 'month' ? sourceType : 'text';
@@ -920,7 +928,10 @@ function showFailureReview(failures: FillFailure[]): void {
     input.style.cssText = 'width:100%;min-height:38px;padding:8px 10px;box-sizing:border-box;border:1px solid #bfd9d3;border-radius:9px;background:#fff;color:#0b2630;outline:none;';
     actions.style.cssText = 'display:flex;gap:8px;margin-top:9px;';
     remember.type = 'button';
-    remember.textContent = '填写并记住';
+    // 重复行的字段签名不能标识学校或公司，避免把一行的答案记到其它行。
+    const thisRowOnly = failure.fieldType === FieldType.SCHOOL_ADDRESS || failure.fieldType === FieldType.EDUCATION_TYPE
+      || failure.fieldType === FieldType.INDUSTRY || failure.fieldType === FieldType.WORK_LOCATION;
+    remember.textContent = thisRowOnly ? '仅填本项' : '填写并记住';
     remember.style.cssText = 'flex:1;min-height:34px;border:0;border-radius:9px;background:#0f766e;color:#fff;font-weight:700;cursor:pointer;';
     skip.type = 'button';
     skip.textContent = '本次不填';
@@ -968,6 +979,10 @@ function showFailureReview(failures: FillFailure[]): void {
       saveHint.textContent = saved.success ? '识别纠错已保存' : '重新保存识别纠错';
     };
     remember.onclick = async () => {
+      if (thisRowOnly && (!failure.element.isConnected || getLogicalControlValue(failure.element))) {
+        feedback.textContent = '该项已有内容或已变更，请重新预览。';
+        return;
+      }
       const value = input.value.trim();
       if (!value) {
         feedback.textContent = '请先输入准备填写的值';
@@ -982,6 +997,10 @@ function showFailureReview(failures: FillFailure[]): void {
         feedback.style.marginTop = '7px';
         remember.disabled = false;
         remember.textContent = '再次尝试';
+        return;
+      }
+      if (thisRowOnly) {
+        removeRow();
         return;
       }
       const saved = await sendRuntimeMessage({
@@ -1097,7 +1116,7 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
   }
 
   if (message.type === 'PREVIEW_FILL') {
-    sendRuntimeMessage<UserProfile>({ type: 'GET_USER_PROFILE' }).then(async response => {
+    getProfileForFill(message.payload?.resumeId).then(async response => {
       if (!response.success || !response.data) {
         sendResponse({ success: false, error: '请先保存个人资料' });
         return;
@@ -1134,7 +1153,8 @@ const onContentMessage: ContentListener = (message, _sender, sendResponse) => {
         && (location.hostname !== 'jobs.mihoyo.com' || (isMihoyoResume() && !remainingRows && !remainingFields))
         && (remainingRows || remainingFields || remainingValidation) ? fillPage : undefined;
       fillPage = '';
-      sendResponse({ success: true, data: { count, remainingRows, remainingFields, remainingValidation, recoveryUrl } });
+      const retainedRowReasons = [...formFiller.retainedRowReasons];
+      sendResponse({ success: true, data: { count, remainingRows, remainingFields, remainingValidation, recoveryUrl, retainedRowReasons } });
     }).catch((error) => {
       sendResponse({ success: false, error: error instanceof Error ? error.message : '撤销失败' });
     }).finally(() => { quickFillRunning = false; });

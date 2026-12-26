@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { trackAddedRow } from './addedRows.ts';
+import { FormFiller } from './formFiller.ts';
 import { findSectionModule, isMihoyoAddButton } from './formSections.ts';
 import { getChoiceGroup, getChoiceQuestion, getLogicalControlValue, isLogicalChoiceRepresentative } from './controlSemantics.ts';
 import {
   canFillMihoyoWechat, clearMihoyoWechatType, isMihoyoAuxiliary, mihoyoField,
-  selectMihoyoDegree, selectMihoyoWechat,
+  selectMihoyoDegree, selectMihoyoStudyForm, selectMihoyoWechat,
 } from './mihoyoResume.ts';
 import { FieldType } from '../shared/types.ts';
 
@@ -44,7 +45,44 @@ test('无 name 单选按本题归组，已选调剂不报缺失，且不影响�
   assert.equal(getChoiceQuestion(education[0]), '学习形式');
 });
 
-test('只从本行学历下拉选择精确选项，已有选择不覆盖，学校所在地不识别成学校', async () => {
+test('学习形式区分全日制和非全日制，兼容统招前缀，不猜测或改选', () => {
+  const choices = ['全日制', '非全日制'].map(textContent => Object.assign(new HTMLInputElement(), {
+    getRootNode: () => ({}), closest: () => ({ textContent }), checked: false, click() { this.checked = true; },
+  }));
+  assert.equal(selectMihoyoStudyForm(choices, '统招'), false);
+  assert.equal(selectMihoyoStudyForm(choices, '统招非全日制'), true);
+  assert.deepEqual(choices.map(choice => choice.checked), [false, true]);
+  assert.equal(selectMihoyoStudyForm(choices, '全日制'), false);
+  choices[1].checked = false;
+  assert.equal(selectMihoyoStudyForm(choices, '统招全日制'), true);
+  assert.deepEqual(choices.map(choice => choice.checked), [true, false]);
+});
+
+test('米哈游个人字段、学校所在地、行业和工作地点按各自控件识别', () => {
+  const field = (id: string, section = '') => ({
+    id, closest: (selector: string) => selector === section ? {} : null,
+  }) as unknown as HTMLInputElement;
+  for (const [key, expected] of [
+    ['lastName', FieldType.LAST_NAME_PINYIN], ['firstName', FieldType.FIRST_NAME_PINYIN],
+    ['nicknameList', FieldType.NICKNAME], ['birthPlace', FieldType.HOMETOWN],
+    ['selfWebList', FieldType.HOMEPAGE], ['workUrlList', FieldType.PORTFOLIO_URL],
+    ['personalDesc', FieldType.SELF_EVALUATION],
+  ]) assert.equal(mihoyoField(field('resumeInfo_' + key)), expected, key);
+  assert.equal(mihoyoField(field('educations_1_schoolAddress', '#resume-form-edu')), FieldType.SCHOOL_ADDRESS);
+  assert.equal(mihoyoField(field('practices_0_industry', '#resume-form-intern')), FieldType.INDUSTRY);
+  assert.equal(mihoyoField(field('practices_1_companyAddress', '#resume-form-intern')), FieldType.WORK_LOCATION);
+  assert.equal(mihoyoField(field('practices_1_companyAddress')), undefined);
+  const id = 'resumeInfo_lastName';
+  for (const labelText of ['验证码', '紧急联系人']) {
+    assert.equal(mihoyoField(field(id), {
+      name: '', id, labelText, placeholder: '', type: 'text', autocomplete: '', contextText: '',
+    }), FieldType.UNKNOWN);
+  }
+  location.hash = '#/campus/other';
+  assert.equal(mihoyoField(field(id)), undefined);
+});
+
+test('只从本行学历下拉选择精确选项，已有选择不覆盖', async () => {
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'MouseEvent');
   let selected = '', open = false, attempts = 0;
   const select = {
@@ -68,8 +106,6 @@ test('只从本行学历下拉选择精确选项，已有选择不覆盖，学�
     assert.equal(await selectMihoyoDegree(degree, '专科'), false);
     assert.equal(attempts, 2);
     assert.equal(selected, '本科');
-    const address = { id: 'educations_1_schoolAddress', closest: (s: string) => s === '#resume-form-edu' ? {} : null };
-    assert.equal(mihoyoField(address as unknown as HTMLInputElement), FieldType.UNKNOWN);
   } finally {
     if (prior) Object.defineProperty(globalThis, 'MouseEvent', prior);
     else Reflect.deleteProperty(globalThis, 'MouseEvent');
@@ -172,6 +208,59 @@ test('删除仅限新增空行。用户改过的字段、后加的字段及已�
   record.dispose();
 });
 
+test('同组未选中的学习形式不应阻止撤销，改选后不能整行删除', () => {
+  const { track, inserted, clicks } = setup();
+  const group = { querySelectorAll: () => inserted };
+  for (const option of inserted) {
+    Object.setPrototypeOf(option, HTMLInputElement.prototype);
+    Object.assign(option, {
+      type: 'radio', name: '', checked: false, getRootNode: () => ({}),
+      addEventListener() {}, removeEventListener() {},
+      closest: (s: string) => s === 'label' ? { textContent: '学习形式' } : group,
+    });
+  }
+  const record = track();
+  assert.ok(record);
+  const owned = (element: Element) => element === inserted[0];
+  inserted[1].checked = true;
+  assert.equal(record.remove(owned), false);
+  inserted[1].checked = false;
+  inserted[0].checked = true;
+  assert.equal(record.remove(owned), true);
+  assert.equal(clicks.length, 1);
+  record.dispose();
+});
+
+test('只等原按钮恢复可用，等待时有人补充内容就保留整行并告知原因', async () => {
+  for (const changed of [false, true]) {
+    const { track, inserted, buttons, clicks } = setup();
+    const record = track();
+    assert.ok(record);
+    const action = buttons[0];
+    action.getClientRects = () => [];
+    const filler = new FormFiller();
+    filler['addedRows'].push(record);
+    filler.remainingRows = 1;
+    filler['waitFor'] = async (predicate, timeoutMs) => {
+      if (timeoutMs === 480) {
+        assert.equal(predicate(), false);
+        action.getClientRects = () => [1];
+        if (changed) inserted[1].value = '用户补充';
+      }
+      return predicate();
+    };
+    Object.assign(inserted[0], { isConnected: true });
+    action.click = () => {
+      Object.assign(inserted[0], { isConnected: false });
+      return clicks.push('新增行');
+    };
+    await filler.undoLastFill();
+    assert.deepEqual(clicks, changed ? [] : ['新增行']);
+    assert.equal(filler.remainingRows, Number(changed));
+    assert.deepEqual([...filler.retainedRowReasons], changed ? ['实习经历，记录中有其他内容'] : []);
+  }
+});
+
 test('新增后删除按钮被替换、出现多个删除入口或已切换页面时停止', () => {
   const { track, buttons, clicks } = setup();
   const record = track();
@@ -181,6 +270,7 @@ test('新增后删除按钮被替换、出现多个删除入口或已切换页�
   assert.equal(record.remove(), false);
   buttons.shift();
   assert.equal(record.remove(), false);
+  assert.equal(record.removalBlocker(() => true), '无法确认原删除按钮');
   buttons[0] = original;
   location.hash = '#/campus/resume/position/edit/456';
   assert.equal(record.remove(), false);

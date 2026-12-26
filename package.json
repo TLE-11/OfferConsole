@@ -30,6 +30,7 @@
     "mammoth": "^1.12.0",
     "marked": "^18.0.6",
     "pdfjs-dist": "^6.1.200",
+    "pinyin-pro": "3.29.5",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },

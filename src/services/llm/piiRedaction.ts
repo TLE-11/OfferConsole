@@ -119,6 +119,11 @@ export function collectProfilePiiEntries(profile: UserProfile | null | undefined
   if (!personal) return [];
   return [
     { label: '姓名', values: [personal.name].filter(Boolean) as string[] },
+    { label: '姓全拼', values: [personal.lastNamePinyin].filter(Boolean) as string[] },
+    { label: '名全拼', values: [personal.firstNamePinyin].filter(Boolean) as string[] },
+    { label: '昵称', values: [personal.nickname].filter(Boolean) as string[] },
+    { label: '个人主页', values: [personal.homepage].filter(Boolean) as string[] },
+    { label: '作品链接', values: [personal.portfolioUrl].filter(Boolean) as string[] },
     { label: '手机号', values: [personal.phone].filter(Boolean) as string[] },
     { label: '邮箱', values: [personal.email].filter(Boolean) as string[] },
     { label: '微信号', values: [personal.wechat].filter(Boolean) as string[] },

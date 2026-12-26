@@ -104,6 +104,18 @@ test('collectProfilePiiEntries 从资料收集身份与联系方式字段', () =
   assert.ok(!byLabel.has('学校'), '学校属于公开履历信息，不应脱敏');
 });
 
+test('姓名拼音、昵称与个人链接也在出站前脱敏，返回后各自还原', () => {
+  const personal = {
+    lastNamePinyin: 'Zhang', firstNamePinyin: 'Ming', nickname: '星星',
+    homepage: 'https://example.org/Zhang', portfolioUrl: 'https://example.org/Zhang/book',
+  };
+  const redactor = createPiiRedactor(collectProfilePiiEntries({ personal } as UserProfile));
+  const source = Object.values(personal).join(' ');
+  const masked = redactor.redactText(source);
+  assert.equal(masked, '【姓全拼】 【名全拼】 【昵称】 【个人主页】 【作品链接】');
+  assert.equal(redactor.restoreText(masked), source);
+});
+
 test('collectProfilePiiEntries 对空资料返回空数组', () => {
   assert.deepEqual(collectProfilePiiEntries(null), []);
   assert.deepEqual(collectProfilePiiEntries(undefined), []);

@@ -52,19 +52,25 @@ function validateOptionalObjectArray(value: unknown, fields: string[]): boolean 
   return value === undefined || validateObjectArray(value, fields);
 }
 
+// 独立快照和默认资料共享字段约束。旧备份可省略这些字段。
+const personalFields = [
+  'name', 'gender', 'birthDate', 'phone', 'email', 'wechat', 'idCard',
+  'politicalStatus', 'ethnicity', 'hometown', 'currentAddress', 'selfEvaluation',
+  'lastNamePinyin', 'firstNamePinyin', 'nickname', 'homepage', 'portfolioUrl',
+];
+const educationFields = [
+  'id', 'school', 'schoolAddress', 'college', 'educationType', 'major', 'majorCategory', 'degree',
+  'academicDegree', 'startDate', 'endDate', 'gpa', 'ranking',
+];
+const experienceFields = [
+  'id', 'company', 'industry', 'workLocation', 'position', 'startDate', 'endDate', 'description', 'achievements',
+];
+
 function validateResumeProfileSnapshot(value: unknown): boolean {
   if (!isPlainObject(value) || !isPlainObject(value.personal)) return false;
-  if (!hasOnlyStringFields(value.personal, [
-    'name', 'gender', 'birthDate', 'phone', 'email', 'wechat', 'idCard',
-    'politicalStatus', 'ethnicity', 'hometown', 'currentAddress', 'selfEvaluation',
-  ])) return false;
-  if (!validateObjectArray(value.education, [
-    'id', 'school', 'college', 'educationType', 'major', 'majorCategory', 'degree', 'academicDegree',
-    'startDate', 'endDate', 'gpa', 'ranking',
-  ])) return false;
-  if (!validateObjectArray(value.experience, [
-    'id', 'company', 'position', 'startDate', 'endDate', 'description', 'achievements',
-  ])) return false;
+  if (!hasOnlyStringFields(value.personal, personalFields)) return false;
+  if (!validateObjectArray(value.education, educationFields)) return false;
+  if (!validateObjectArray(value.experience, experienceFields)) return false;
   if (!validateObjectArray(value.projects, [
     'id', 'name', 'role', 'startDate', 'endDate', 'description', 'achievements', 'technologies',
   ])) return false;
@@ -74,18 +80,9 @@ function validateResumeProfileSnapshot(value: unknown): boolean {
 function validateUserProfile(value: unknown): value is UserProfile {
   if (!isPlainObject(value) || !isPlainObject(value.personal)) return false;
   if (value.resumeSourceRemoved !== undefined && typeof value.resumeSourceRemoved !== 'boolean') return false;
-  if (!hasOnlyStringFields(value.personal, [
-    'name', 'gender', 'birthDate', 'phone', 'email', 'wechat', 'idCard',
-    'politicalStatus', 'ethnicity', 'hometown', 'currentAddress', 'selfEvaluation',
-  ])) return false;
-
-  if (!validateOptionalObjectArray(value.education, [
-    'id', 'school', 'college', 'educationType', 'major', 'majorCategory', 'degree', 'academicDegree',
-    'startDate', 'endDate', 'gpa', 'ranking',
-  ])) return false;
-  if (!validateOptionalObjectArray(value.experience, [
-    'id', 'company', 'position', 'startDate', 'endDate', 'description', 'achievements',
-  ])) return false;
+  if (!hasOnlyStringFields(value.personal, personalFields)) return false;
+  if (!validateOptionalObjectArray(value.education, educationFields)) return false;
+  if (!validateOptionalObjectArray(value.experience, experienceFields)) return false;
   if (!validateOptionalObjectArray(value.projects, [
     'id', 'name', 'role', 'startDate', 'endDate', 'description', 'achievements', 'technologies',
   ])) return false;

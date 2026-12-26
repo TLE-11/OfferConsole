@@ -105,6 +105,31 @@ export function ExperienceSection({
 
           <div style={styles.row}>
             <div style={styles.group}>
+              <label style={styles.label} htmlFor={`industry-${index}`}>所在行业</label>
+              <input
+                id={`industry-${index}`}
+                type="text"
+                value={item.industry || ''}
+                onChange={e => updateExp(index, 'industry', e.target.value)}
+                style={styles.input}
+                placeholder="如 互联网"
+              />
+            </div>
+            <div style={styles.group}>
+              <label style={styles.label} htmlFor={`workLocation-${index}`}>工作地点</label>
+              <input
+                id={`workLocation-${index}`}
+                type="text"
+                value={item.workLocation || ''}
+                onChange={e => updateExp(index, 'workLocation', e.target.value)}
+                style={styles.input}
+                placeholder="实际工作城市"
+              />
+            </div>
+          </div>
+
+          <div style={styles.row}>
+            <div style={styles.group}>
               <label style={styles.label}>开始时间</label>
               <input
                 type="text"

@@ -87,6 +87,7 @@ import {
   handleVisualRegionFill,
 } from './visualRegionFill.ts';
 import { areEquivalentDates } from '../utils/dateValue.ts';
+import { withNamePinyin } from './namePinyin.ts';
 import { ensureContentScriptForTab } from './contentScriptConnection.ts';
 import {
   buildProfileForResume,
@@ -266,8 +267,13 @@ export async function handleMessage(
   sender: chrome.runtime.MessageSender
 ): Promise<MessageResponse> {
   switch (message.type) {
-    case 'GET_USER_PROFILE':
-      return await handleGetUserProfile();
+    case 'GET_USER_PROFILE': {
+      const result = await handleGetUserProfile();
+      if (message.payload?.withNamePinyin && result.data) {
+        result.data = withNamePinyin(result.data, message.payload.resumeId);
+      }
+      return result;
+    }
 
     case 'SAVE_USER_PROFILE':
       return await handleSaveUserProfile(message.payload);

@@ -57,7 +57,10 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[], canRem
   if (!before.every(input => module.contains(input))) return;
   const inputs = rowInputs(module).filter(input => !before.includes(input));
   if (inputs.length < 2 || inputs.some(input => input.type === 'file' && input.value)) return;
-  const original = inputs.map(input => getLogicalControlValue(input));
+  // 记录撤销归属时按每个按钮的实际选中状态比较，不让同组未选项也被判作改动。
+  const read = (input: FormControl) => section && input instanceof HTMLInputElement && input.type === 'radio'
+    ? input.checked : getLogicalControlValue(input);
+  const original = inputs.map(read);
   const row = section && Array.from(module.querySelectorAll<HTMLElement>(':scope > .ant-row'))
     .find(item => item.contains(inputs[0]));
   const removeAction = row && mihoyoRemoval(module, row, inputs);
@@ -65,10 +68,10 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[], canRem
   let modified = false;
   function onEdit(event: Event) {
     if (!event.isTrusted) return;
-    // 脚本 click() 勾选框和米哈游的“至今”单选项也会触发可信的 input 和 change。
+    // 脚本 click() 选择学习形式或“至今”也会产生可信的 input/change。
+    // 用户操作由可信的 click、pointerdown 和 keydown 单独记录。
     if (event.target instanceof HTMLInputElement && (event.type === 'change' || event.type === 'input')
-      && (event.target.type === 'checkbox' || (row && event.target.type === 'radio'
-        && event.target.closest('label')?.textContent?.trim() === '至今'))) return;
+      && (event.target.type === 'checkbox' || (row && event.target.type === 'radio'))) return;
     modified = true;
   }
   // 用户也可能直接点日期或下拉框的外层图标。
@@ -89,16 +92,30 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[], canRem
     }
   };
   let pendingAction: HTMLElement | undefined;
+  function removalBlocker(owned: (input: FormControl) => boolean) {
+    if (modified) return '记录有手动操作';
+    if (!canRemove() || page !== location.href || !module.isConnected
+      || before.some(input => !module.contains(input)) || inputs.some(input => !module.contains(input))) {
+      return '页面或控件已变更';
+    }
+    if (inputs.some((input, i) => read(input) !== original[i] && !owned(input))) return '记录中有其他内容';
+    if (!row) return;
+    if (!removeAction || mihoyoListSection(module) !== section) return '无法确认新增记录';
+    if (mihoyoRemoval(module, row, inputs) === removeAction) return;
+    if (row.previousElementSibling?.querySelectorAll('button')[0] === removeAction
+      && (removeAction.disabled || !removeAction.getClientRects().length)) return '删除按钮暂不可用';
+    return '无法确认原删除按钮';
+  }
   return {
     inputs,
     dispose,
+    section,
+    removalBlocker,
     remove(owned: (input: FormControl) => boolean = () => false) {
-      if (!canRemove() || modified || page !== location.href || !module.isConnected || before.some(input => !module.contains(input))
-        || inputs.some((input, i) => !module.contains(input) || (getLogicalControlValue(input) !== original[i] && !owned(input)))) return false;
+      if (removalBlocker(owned)) return false;
       if (row) {
-        const action = mihoyoRemoval(module, row, inputs);
-        if (!action || action !== removeAction || mihoyoListSection(module) !== section) return false;
-        action.click();
+        if (!removeAction) return false;
+        removeAction.click();
         return true;
       }
       const candidates = Array.from(module.querySelectorAll<HTMLElement>('button, [role=button], [title], [aria-label], span, div'))
@@ -137,7 +154,7 @@ export function trackAddedRow(module: HTMLElement, before: FormControl[], canRem
         const row = action.closest('.table-field-tiled-item');
         if (!canRemove() || modified || dialogs.length !== 1 || !row || page !== location.href || !module.contains(row)
           || before.some(input => !module.contains(input) || row.contains(input))
-          || inputs.some((input, i) => !row.contains(input) || (getLogicalControlValue(input) !== original[i] && !owned(input)))
+          || inputs.some((input, i) => !row.contains(input) || (read(input) !== original[i] && !owned(input)))
           || rowInputs(row as HTMLElement).some(input => !inputs.includes(input))) return;
         const ok = removalConfirmation(dialogs[0]);
         if (!ok || document.activeElement !== ok) continue;
