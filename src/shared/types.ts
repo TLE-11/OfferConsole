@@ -9,6 +9,8 @@ export interface UserProfile {
   certifications: CertificationInfo[];
   resume?: ResumeInfo;
   resumes?: ResumeVariant[];
+  /** 初始化全局资料的简历已删除，无法再区分其原值与手动补录。 */
+  resumeSourceRemoved?: boolean;
 }
 
 export interface CustomInformation {

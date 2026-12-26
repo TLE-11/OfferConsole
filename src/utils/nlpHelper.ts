@@ -290,7 +290,8 @@ export class NLPHelper {
 
     const flushDescription = () => {
       if (entries.length > 0 && currentDescription.length > 0) {
-        entries[entries.length - 1].description = currentDescription.join('\n');
+        const entry = entries[entries.length - 1];
+        entry.description = [entry.description, currentDescription.join('\n')].filter(Boolean).join('｜');
       }
       currentDescription = [];
     };
@@ -303,8 +304,11 @@ export class NLPHelper {
       if (startDate && rest.length <= 100 && !/[。；;]/.test(rest)) {
         flushDescription();
 
-        const parts = rest.split(/[|｜·，,、\s]{1,}/).map(p => p.trim()).filter(Boolean);
-        const { company, position } = NLPHelper.splitCompanyPosition(parts);
+        // “公司 · 团队｜岗位”中，竖线右侧是完整职务。团队名不能并进公司或职位。
+        const team = /^([^·|｜]+?)\s+·\s+([^·|｜]+?)\s*[|｜]\s*([^|｜]+)$/.exec(rest);
+        const { company, position } = team
+          ? { company: team[1].trim(), position: team[3].trim() }
+          : NLPHelper.splitCompanyPosition(rest.split(/[|｜·，,、\s]+/).filter(Boolean));
 
         entries.push({
           id: `exp-${entries.length}`,
@@ -312,7 +316,7 @@ export class NLPHelper {
           position,
           startDate,
           endDate,
-          description: '',
+          description: team?.[2].trim() || '',
         });
         continue;
       }
@@ -517,6 +521,13 @@ export class NLPHelper {
         } else if (field === 'email') {
           value = value.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/)?.[0] || value;
         } else if (field === 'wechat') {
+          // “电话/微信”明确将同一号码用于两者，单独的微信标签仍按微信号识别。
+          const shared = /(?:电话|手机(?:号(?:码)?)?)\s*[/／、]\s*$/.test(line.slice(0, marker.index))
+            && value.match(/^(?:\+?86[-\s]?)?(1[3-9]\d{9})(?=$|[\s|｜，,;；])/);
+          if (shared) {
+            result.wechat = shared[1];
+            continue;
+          }
           // 简历页眉常把电话、邮箱紧跟在「微信」标签后；它们不是微信号。
           value = value
             .replace(/(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/g, '')
@@ -547,8 +558,9 @@ export class NLPHelper {
     );
     if (politicalMatch) result.politicalStatus = politicalMatch[1];
 
-    // 出生日期：2002年5月 / 2002.05 / 2002-05；排除明显是学历起止年份的范围
-    const birthMatch = head.match(/(?<!\d)(19[5-9]\d|20[0-2]\d)\s*[年.\-/]\s*(\d{1,2})\s*月?(?!\s*[-~—–至])/);
+    // 去掉整段起止时间，不能在开始月上回退一位，或把结束月当出生日期。
+    const header = head.split('\n').filter(line => !NLPHelper.extractDateRange(line).startDate).join('\n');
+    const birthMatch = header.match(/(?<!\d)(19[5-9]\d|20[0-2]\d)\s*[年.\-/]\s*(1[0-2]|0?[1-9])(?!\d)\s*月?/);
     if (birthMatch) {
       result.birthDate = `${birthMatch[1]}-${birthMatch[2].padStart(2, '0')}`;
     }
@@ -606,7 +618,8 @@ export class NLPHelper {
     if (emails.length > 0) personal.email = emails[0];
 
     // 「标签: 值」优先，其次才是无标签的特征识别，避免覆盖更可靠的结果
-    Object.assign(personal, this.extractUnlabeledFields(text));
+    const basic = sections.filter(s => s.kind === 'basic').flatMap(s => s.lines).join('\n');
+    Object.assign(personal, this.extractUnlabeledFields(hasSections ? basic : text));
     Object.assign(personal, this.extractLabeledFields(text));
 
     if (!personal.name) {

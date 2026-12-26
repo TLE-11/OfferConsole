@@ -46,6 +46,47 @@ function profile(...education: Partial<UserProfile['education'][number]>[]): Use
   return normalizeUserProfile({ education } as UserProfile);
 }
 
+test('选中简历时，曾补录的旧公司名和旧结束月不覆盖当前快照', () => {
+  const fields = card('实习经历', FieldType.COMPANY, FieldType.END_DATE);
+  const data = profile();
+  data.experience = [{ id: 'a', company: '甲单位', position: '研发', description: '', startDate: '2025-01', endDate: '2025-07' }];
+  data.resume = { parsedProfile: { experience: data.experience } } as any;
+  const filler = new FormFiller();
+  const prior = Object.fromEntries(fields.map(({ element }, i) => [
+    filler.getFieldSignature(element), { value: i ? '至今' : '旧公司' },
+  ])) as any;
+  assert.deepEqual(filler.buildFillPreview(fields, data, prior).map(item => item.value), ['甲单位', '2025-07']);
+  assert.equal(filler.getLearnedValue({ profilePath: 'experience[1].endDate', value: '至今' } as any, data), '');
+});
+
+test('教育行按新版学校和专业填写，不沿用旧简历相同行号的答案', () => {
+  const fields = card('教育背景', FieldType.SCHOOL, FieldType.MAJOR);
+  const data = profile({ school: '甲大学', major: '计算机' });
+  data.resume = { parsedProfile: { education: data.education } } as any;
+  const filler = new FormFiller();
+  const prior = Object.fromEntries(fields.map(({ element }) => [
+    filler.getFieldSignature(element), { value: '旧答案' },
+  ])) as any;
+  assert.deepEqual(filler.buildFillPreview(fields, data, prior).map(item => item.value), ['甲大学', '计算机']);
+});
+
+test('选择新版后技能和自我评价不读旧记忆，所选版本未解析时也不猜', () => {
+  const fields = card('个人信息', FieldType.SKILLS, FieldType.SELF_EVALUATION);
+  const data = profile();
+  const filler = new FormFiller();
+  const prior = Object.fromEntries(fields.map(({ element }) => [
+    filler.getFieldSignature(element), { value: '旧答案' },
+  ])) as any;
+  data.skills = ['新版技能'];
+  data.resume = { parsedProfile: { skills: data.skills } } as any;
+  assert.deepEqual(filler.buildFillPreview(fields, data, prior).map(item => item.value), ['新版技能']);
+  data.skills = [];
+  data.resume = { id: 'new' } as any;
+  data.resumes = [{ id: 'old' }, data.resume] as any;
+  assert.deepEqual(filler.buildFillPreview(fields, data, prior), []);
+  assert.equal(filler.getLearnedValue({ profilePath: 'personal.selfEvaluation', value: '旧评价' } as any, data), '');
+});
+
 test('缺少对应层次时预览和快填都留空，保留人工复核且不再让 AI 猜测', async () => {
   const filler = new FormFiller();
   const fields = card('硕士研究生教育经历', FieldType.SCHOOL, FieldType.DEGREE, FieldType.EDUCATION_TYPE);

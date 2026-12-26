@@ -8,6 +8,7 @@ import type {
   ResumeVariant,
   UserProfile,
 } from './types.ts';
+import { areEquivalentDates } from '../utils/dateValue.ts';
 import { normalizeBirthDateValue, normalizePoliticalStatusValue } from './personal.ts';
 
 export const LEGACY_RESUME_ID = 'legacy-resume';
@@ -66,8 +67,6 @@ function mergeEducationWithFallback(
   selectedEducation: EducationInfo[],
   fallbackEducation: EducationInfo[],
 ): EducationInfo[] {
-  if (selectedEducation.length === 0) return fallbackEducation;
-
   const used = new Set<EducationInfo>();
   return selectedEducation.map(selected => {
     const school = normalizeRecordKeyPart(selected.school);
@@ -84,16 +83,19 @@ function mergeEducationWithFallback(
     const [fallback] = matches;
     used.add(fallback);
 
-    const merged = { ...fallback, ...selected };
-    for (const key of Object.keys(fallback) as Array<keyof EducationInfo>) {
-      const selectedValue = selected[key];
-      if (typeof selectedValue !== 'string' || !selectedValue.trim()) {
-        Object.assign(merged, { [key]: fallback[key] });
-      }
-    }
-    merged.id = selected.id || fallback.id;
-    return merged;
+    return supplementRecord(selected, fallback);
   });
+}
+
+function supplementRecord<T extends { id: string }>(selected: T, fallback: T, otherVersions: T[] = []): T {
+  const merged = { ...selected };
+  for (const key of Object.keys(fallback) as Array<keyof T>) {
+    const value = selected[key];
+    if (typeof value === 'string' && value.trim()) continue;
+    // 旧快照留在默认资料里的原值不属于手动补录。
+    if (!otherVersions.some(other => other[key] === fallback[key])) merged[key] = fallback[key];
+  }
+  return merged;
 }
 
 function hasRecordContent<T extends { id: string }>(record: T): boolean {
@@ -106,59 +108,44 @@ function normalizeRecordKeyPart(value: string | undefined): string {
   return (value || '').trim().toLowerCase().replace(/\s+/g, '');
 }
 
-/**
- * 简历解析可能漏掉某一条经历；不能因为解析出了一条，就把设置页里的其余条目全部丢弃。
- * 对同一条记录，优先使用所选简历的内容并用全局资料补齐空字段；未匹配到的全局记录追加在末尾。
- */
-function mergeParsedRecordsWithFallback<T extends { id: string }>(
-  parsedRecords: T[],
-  fallbackRecords: T[],
-  getKey: (record: T) => string,
-): T[] {
-  const parsedWithContent = parsedRecords.filter(hasRecordContent);
-  if (parsedWithContent.length === 0) return fallbackRecords;
+function sameExperience(left: ExperienceInfo, right: ExperienceInfo): boolean {
+  const company = normalizeRecordKeyPart(left.company);
+  const position = normalizeRecordKeyPart(left.position);
+  if (!company || !position || company !== normalizeRecordKeyPart(right.company)
+    || position !== normalizeRecordKeyPart(right.position)) return false;
 
-  const consumedFallbackIndexes = new Set<number>();
-  const merged = parsedWithContent.map(parsed => {
-    const parsedKey = getKey(parsed);
-    const fallbackIndex = fallbackRecords.findIndex((fallback, index) => (
-      !consumedFallbackIndexes.has(index) && parsedKey && getKey(fallback) === parsedKey
-    ));
-    if (fallbackIndex < 0) return parsed;
+  // 同一公司、同一岗位也可能有多段任期。有任一端冲突就不借用另一段的描述或日期。
+  return (['startDate', 'endDate'] as const).every(key => {
+    const a = left[key]?.trim();
+    const b = right[key]?.trim();
+    return !a || !b || a === b || areEquivalentDates(a, b);
+  });
+}
 
-    consumedFallbackIndexes.add(fallbackIndex);
-    const fallback = fallbackRecords[fallbackIndex];
-    const completed = { ...fallback, ...parsed };
-    for (const key of Object.keys(fallback) as Array<keyof T>) {
-      const parsedValue = parsed[key];
-      if (typeof parsedValue !== 'string' || !parsedValue.trim()) {
-        Object.assign(completed, { [key]: fallback[key] });
-      }
-    }
-    completed.id = parsed.id || fallback.id;
-    return completed;
+function mergeExperiences(
+  selected: ExperienceInfo[],
+  profile: UserProfile,
+  otherResumes: ResumeVariant[],
+): ExperienceInfo[] {
+  if (profile.resumeSourceRemoved) return selected;
+  const fallback = profile.experience;
+  const otherJobs = otherResumes.flatMap(resume => resume.parsedProfile?.experience || []);
+  const used = new Set<ExperienceInfo>();
+  const merged = selected.map(row => {
+    const matches = fallback.filter(item => sameExperience(row, item));
+    if (matches.length !== 1) return row;
+    const [match] = matches;
+    if (selected.filter(item => sameExperience(item, match)).length !== 1) return row;
+    used.add(match);
+    return supplementRecord(row, match, otherJobs.filter(item => sameExperience(item, match)));
   });
 
-  return [
-    ...merged,
-    ...fallbackRecords.filter((_, index) => !consumedFallbackIndexes.has(index)),
-  ];
-}
-
-function getExperienceRecordKey(record: ExperienceInfo): string {
-  // 解析器经常先识别公司和职位，日期再由用户在设置页补充；日期不能作为匹配前提。
-  return [record.company, record.position].map(normalizeRecordKeyPart).join('|');
-}
-
-function selectParsedRecordsOrFallback<T extends { id: string }>(
-  parsedRecords: T[],
-  fallbackRecords: T[],
-): T[] {
-  return parsedRecords.some(hasRecordContent) ? parsedRecords : fallbackRecords;
-}
-
-function selectParsedSkillsOrFallback(parsedSkills: string[], fallbackSkills: string[]): string[] {
-  return parsedSkills.some(skill => skill.trim()) ? parsedSkills : fallbackSkills;
+  // 兼容旧的单简历残缺解析：只读到了公司和职位，且每条都能在设置中唯一对应。
+  if (!otherResumes.length && selected.length && used.size === selected.length
+    && selected.every(row => !row.startDate && !row.endDate && !row.description)) {
+    return [...merged, ...fallback.filter(row => !used.has(row))];
+  }
+  return merged;
 }
 
 function normalizeResumeProfileSnapshot(snapshot: ResumeProfileSnapshot): ResumeProfileSnapshot {
@@ -253,33 +240,52 @@ export function removeResumeVariant(profile: UserProfile, id: string): UserProfi
     ...profile,
     resumes,
     resume: legacyWasRemoved ? resumes[0] : profile.resume,
+    // 保留设置页的原值，但新默认文件不能继承已删除文件的经历。旧库可能没有兼容字段。
+    ...(legacyWasRemoved || !profile.resume ? { resumeSourceRemoved: true } : {}),
   };
 }
 
 export function resolveResumeSelection(
   profile: Pick<UserProfile, 'resume' | 'resumes'>,
   resumeId: string | null | undefined,
-): ResumeInfo | undefined {
+): ResumeVariant | undefined {
   if (resumeId === null) return undefined;
-  if (resumeId === undefined) return profile.resume || getResumeLibrary(profile)[0];
-  return getResumeLibrary(profile).find(resume => resume.id === resumeId);
+  const library = getResumeLibrary(profile);
+  if (resumeId !== undefined) return library.find(resume => resume.id === resumeId);
+  // 兼容字段可能只有原文件，迁移或重新解析的快照以简历库为准。
+  const legacy = profile.resume;
+  if (!legacy) return library[0];
+  return library.find(item => item.fileName === legacy.fileName && item.fileData === legacy.fileData);
+}
+
+// 多版本库中尚未解析的文件也要隔离旧答案，不能因为缺少快照跳过隔离。
+export function usesResumeSnapshot(profile: UserProfile): boolean {
+  return !!(profile.resume && 'parsedProfile' in profile.resume && profile.resume.parsedProfile)
+    || (profile.resumes?.length ?? 0) > 1 || !!profile.resumeSourceRemoved;
 }
 
 /**
  * 使用所选简历的独立解析结果生成本次填写资料。
  * 基本信息以用户手动维护的全局资料为准，简历解析结果只补齐空白项；
- * 经历、项目和技能优先跟随所选简历；解析结果为空时回退到个人信息页，
- * 避免“资料明明已保存，悬浮窗却显示 0 个”。
+ * 多版本的经历、项目、技能和评价独立。单简历未识别到经历及项目时保留设置页兜底。
  */
 export function buildProfileForResume(
   profile: UserProfile,
   resumeId: string | null | undefined,
 ): UserProfile {
-  const selected = resolveResumeSelection(profile, resumeId) as ResumeVariant | undefined;
-  if (!selected?.parsedProfile) return profile;
+  const selected = resolveResumeSelection(profile, resumeId);
+  if (!selected && resumeId == null) return profile;
+  const otherResumes = getResumeLibrary(profile).filter(item => item.id !== selected?.id);
+  const useSingleResumeDefaults = !!selected && !otherResumes.length && !profile.resumeSourceRemoved;
+  if (useSingleResumeDefaults && !selected?.parsedProfile) return profile;
 
+  // 选中的版本未解析或已删除时，不能偷偷换成默认简历的经历。
+  const snapshot = selected?.parsedProfile ?? createResumeProfileSnapshot({ rawText: '' });
+  const experience = snapshot.experience.filter(hasRecordContent);
+  const projects = snapshot.projects.filter(hasRecordContent);
+  const allowFallback = useSingleResumeDefaults && !experience.length && !projects.length;
   const parsedPersonal = Object.fromEntries(
-    Object.entries(selected.parsedProfile.personal)
+    Object.entries(snapshot.personal)
       .filter(([, value]) => typeof value === 'string' && value.trim()),
   );
   const globalPersonal = Object.fromEntries(
@@ -289,15 +295,17 @@ export function buildProfileForResume(
   return {
     ...profile,
     // 姓名、日期和联系方式等公共资料必须跟随设置页；自我评价仍可随简历版本切换。
-    personal: { ...profile.personal, ...parsedPersonal, ...globalPersonal },
-    education: mergeEducationWithFallback(selected.parsedProfile.education, profile.education),
-    experience: mergeParsedRecordsWithFallback(
-      selected.parsedProfile.experience,
-      profile.experience,
-      getExperienceRecordKey,
-    ),
-    projects: selectParsedRecordsOrFallback(selected.parsedProfile.projects, profile.projects),
-    skills: selectParsedSkillsOrFallback(selected.parsedProfile.skills, profile.skills),
+    personal: {
+      ...profile.personal,
+      selfEvaluation: allowFallback ? profile.personal.selfEvaluation : '',
+      ...parsedPersonal,
+      ...globalPersonal,
+    },
+    education: useSingleResumeDefaults && !snapshot.education.length
+      ? profile.education : mergeEducationWithFallback(snapshot.education, profile.education),
+    experience: allowFallback ? profile.experience : mergeExperiences(experience, profile, otherResumes),
+    projects: allowFallback ? profile.projects : projects,
+    skills: allowFallback && !snapshot.skills.some(skill => skill.trim()) ? profile.skills : snapshot.skills,
     resume: selected,
   };
 }

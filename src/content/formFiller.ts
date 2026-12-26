@@ -2,10 +2,16 @@ import { captureAliEducation } from './aliEducationUndo';
 import { rowInputs, trackAddedRow } from './addedRows';
 import { campusPair, fillCampusPeriod, isPresent, normalizedPeriod, presentCheckbox } from './campusDates';
 import { monthPair, clearPicker, ongoingMonthVisible } from './monthRange';
-import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide, type FormSection } from './formSections';
+import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide, isMihoyoAddButton, type FormSection } from './formSections';
+import { clearMihoyoPeriod, fillMihoyoPeriod, isMihoyoResume, mihoyoPair, mihoyoPresent } from './mihoyoDates';
+import {
+  canFillMihoyoWechat, clearMihoyoWechatType, isMihoyoDegree, mihoyoField, mihoyoIM,
+  selectMihoyoDegree, selectMihoyoWechat,
+} from './mihoyoResume';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
 import { canSelectResume, resumeMimeType } from './resumeUpload';
 import { FieldType } from '../shared/types';
+import { usesResumeSnapshot } from '../shared/resumes';
 import { GENDER_OPTIONS } from '../shared/constants';
 import { adaptDateValue, areEquivalentDates, findDateOptionIndex } from '../utils/dateValue';
 import {
@@ -115,6 +121,8 @@ export class FormFiller {
   private addedRows: Array<NonNullable<ReturnType<typeof trackAddedRow>>> = [];
   remainingRows = 0;
   remainingFields = 0;
+  remainingValidation = 0;
+  private initiallyValid = new Set<FormControl>();
   private previousValues = new Map<FormControl, { before: UndoValue; after: UndoValue }>();
   private currentFillId = Date.now();
   lastFillId = 0;
@@ -199,12 +207,17 @@ export class FormFiller {
     if (!entry) return '';
     if (!entry.profilePath) return entry.value;
     const resolved = readProfilePath(profile, entry.profilePath);
+    if (/^(?:education|experience|projects)\[/.test(entry.profilePath)) return typeof resolved === 'string' ? resolved : '';
+    if (usesResumeSnapshot(profile) && /^(?:personal\.selfEvaluation$|skills(?:$|\[))/.test(entry.profilePath)) {
+      return typeof resolved === 'string' ? resolved : '';
+    }
     return typeof resolved === 'string' && resolved.trim() ? resolved : entry.value;
   }
 
   private beginChange() {
     if (!this.changeCount) {
       this.previousValues.clear();
+      this.initiallyValid.clear();
       this.addedRows.forEach(row => row.dispose());
       this.addedRows = [];
       this.remainingRows = 0;
@@ -223,6 +236,7 @@ export class FormFiller {
   async undoLastFill(fillId = this.lastFillId): Promise<number> {
     // 同一页的其他 frame 可能只参与了更早的填写，不能一起撤销。
     this.remainingFields = 0;
+    this.remainingValidation = 0;
     if (fillId < this.lastFillId) return 0;
     if (fillId !== this.lastFillId) {
       this.previousValues.clear();
@@ -238,10 +252,27 @@ export class FormFiller {
       const change = this.previousValues.get(input);
       return !!change && this.readUndoValue(input) === change.after;
     };
+    // 米哈游新增行的必填项清空就会报错。先撤回整行，无法证明归属时整行保留。
+    const protectedRows = new Set<FormControl>();
+    if (isMihoyoResume()) {
+      for (const row of this.addedRows) row.inputs.forEach(input => protectedRows.add(input));
+      await this.undoAddedRows(unchanged, restored);
+    }
     // 起始月与“至今”由不同控件承载。曾被手改任一端时整对保留。
     const handledDates = new Set<FormControl>();
     for (const [element, { before, after }] of Array.from(this.previousValues.entries()).reverse()) {
-      if (handledDates.has(element)) continue;
+      if (protectedRows.has(element) || handledDates.has(element)) continue;
+      const months = element.isConnected && mihoyoPair(element);
+      if (months) {
+        const box = mihoyoPresent(months);
+        const controls = box ? [...months, box] : months;
+        controls.forEach(input => handledDates.add(input));
+        if (controls.every(input => !this.previousValues.get(input)?.before)
+          && await clearMihoyoPeriod(months, unchanged)) {
+          for (const input of controls) if (this.previousValues.has(input)) restored.add(input);
+        }
+        continue;
+      }
       if (element instanceof HTMLInputElement && before === '' && element.isConnected) {
         const pair = campusPair(element);
         const box = pair && pair[0] === element && presentCheckbox(pair);
@@ -260,6 +291,13 @@ export class FormFiller {
       }
       // 只撤销插件仍然保有的改动，不覆盖用户后续的手动修正或另选的文件。
       if (!element.isConnected || this.readUndoValue(element) !== after) continue;
+      const im = mihoyoIM(element);
+      if (im && element === im.kind) {
+        if (before === '' && after === '微信' && await clearMihoyoWechatType(im.kind)) restored.add(element);
+        continue;
+      }
+      if (isMihoyoResume() && element.id === 'resumeInfo_imList'
+        && (!im || getLogicalControlValue(im.kind) !== '微信')) continue;
       if (element instanceof HTMLInputElement && before === '' && monthPair(element)) {
         const pair = monthPair(element)!;
         if (pair.every(input => this.previousValues.get(input)?.before === ''
@@ -295,23 +333,7 @@ export class FormFiller {
       if (this.readUndoValue(element) !== before) continue;
       restored.add(element);
     }
-    for (const row of this.addedRows.reverse()) {
-      if (row.gone()) {
-        row.dispose();
-        continue;
-      }
-      const owned = row.inputs.filter(input => this.previousValues.has(input) && unchanged(input));
-      try {
-        if (!row.remove(unchanged)) continue;
-        await row.confirmRemoval(unchanged);
-      } finally {
-        row.dispose();
-      }
-      if (await this.waitFor(row.gone, 800)) {
-        this.remainingRows--;
-        owned.forEach(input => restored.add(input));
-      }
-    }
+    await this.undoAddedRows(unchanged, restored);
     if (placeholder) {
       try {
         const { degree } = placeholder;
@@ -332,10 +354,34 @@ export class FormFiller {
       const value = this.readUndoValue(input);
       if (value !== before) restored.delete(input);
       if (before !== after && value === after) this.remainingFields++;
+      if (value === before && this.initiallyValid.has(input) && input.closest('.ant-form-item-has-error')) {
+        this.remainingValidation++;
+      }
     }
+    this.initiallyValid.clear();
     this.previousValues.clear();
     this.addedRows = [];
     return restored.size;
+  }
+
+  private async undoAddedRows(unchanged: (input: FormControl) => boolean, restored: Set<FormControl>) {
+    for (const row of this.addedRows.splice(0).reverse()) {
+      if (row.gone()) {
+        row.dispose();
+        continue;
+      }
+      const owned = row.inputs.filter(unchanged);
+      try {
+        if (!row.remove(unchanged)) continue;
+        await row.confirmRemoval(unchanged);
+      } finally {
+        row.dispose();
+      }
+      if (await this.waitFor(row.gone, 800)) {
+        this.remainingRows--;
+        owned.forEach(input => restored.add(input));
+      }
+    }
   }
   // 字节等网申页面常见模式：经历条目需要先点击“添加”才会出现空白行
   async prepareDynamicSections(profile: UserProfile): Promise<void> {
@@ -431,8 +477,13 @@ export class FormFiller {
       const learnedRow = entry?.profilePath?.match(/^(education|experience|projects)\[(\d+)\]/);
       const rowIndex = learnedRow?.[1] === 'education' ? education
         : learnedRow?.[1] === 'experience' ? experience : project;
-      const learned = learnedRow && Number(learnedRow[2]) !== rowIndex ? '' : this.getLearnedValue(entry, profile);
-      const value = education === -1 || experience === -1 ? null
+      // 重复行、技能和评价按当前简历填写，不能沿用另一版相同行号记住的答案。
+      const useSnapshot = usesResumeSnapshot(profile) && (education !== undefined || experience !== undefined || project !== undefined
+        || type === FieldType.SELF_EVALUATION || type === FieldType.SKILLS);
+      const imAccount = isMihoyoResume() && element.id === 'resumeInfo_imList';
+      const learned = imAccount || useSnapshot || (learnedRow && Number(learnedRow[2]) !== rowIndex)
+        ? '' : this.getLearnedValue(entry, profile);
+      const value = education === -1 || experience === -1 || (imAccount && !canFillMihoyoWechat(element)) ? null
         : learned || this.getValueForField(type, profile, education, experience, project);
       if (type === FieldType.GPA && /[／/].*满分/.test(element.getAttribute('placeholder') || '')
         && !value?.includes('/')) return [];
@@ -440,7 +491,7 @@ export class FormFiller {
     });
     // 日期必须来自同一行。已填一端的受控区间不能通过覆盖两端来补齐。
     for (const entry of plan) {
-      const pair = campusPair(entry.element);
+      const pair = mihoyoPair(entry.element) || campusPair(entry.element);
       if (!pair) continue;
       const [start, end] = pair.map(input => plan.find(item => item.element === input));
       const period = normalizedPeriod(start?.value || '', end?.value || '');
@@ -473,7 +524,8 @@ export class FormFiller {
           this.recordFailure(element, '', fieldType, '', true);
           continue;
         }
-        const pair = campusPair(element);
+        const miPair = mihoyoPair(element);
+        const pair = miPair || campusPair(element);
         if (pair) {
           const entries = pair.map(input => plan.find(item => item.element === input));
           if (entries.every(entry => entry?.value && !skip?.has(entry.element))
@@ -481,11 +533,11 @@ export class FormFiller {
             pair.forEach(input => handled.add(input));
             const values = entries.map(entry => entry!.value!);
             const box = isPresent(values[1]) && location.hostname !== 'jobs.bytedance.com'
-              ? presentCheckbox(pair) : undefined;
+              ? miPair ? mihoyoPresent(pair) : presentCheckbox(pair) : undefined;
             const before = box?.checked;
             let ok = false;
             try {
-              ok = await fillCampusPeriod(pair, values, box);
+              ok = miPair ? await fillMihoyoPeriod(pair, values, box) : await fillCampusPeriod(pair, values, box);
             } finally {
               if (box && before !== undefined) this.rememberChange(box, before, box.checked);
               if (!ok && box && before === false && box.checked && monthPair(pair[0])) {
@@ -565,11 +617,7 @@ export class FormFiller {
   }
 
   private isRadioGroupSatisfied(element: HTMLInputElement): boolean {
-    if (!element.name) return element.checked;
-    const root = element.getRootNode() as Document | ShadowRoot;
-    return Array.from(root.querySelectorAll<HTMLInputElement>(
-      `input[type="radio"][name="${CSS.escape(element.name)}"]`
-    )).some(choice => choice.checked);
+    return getChoiceGroup(element).some(choice => choice.checked);
   }
 
   private countRows(module: HTMLElement, section: RepeatedSection): number {
@@ -589,6 +637,7 @@ export class FormFiller {
 
   private findAddButton(module: HTMLElement, section: RepeatedSection) {
     return addControls(module).find(button => {
+      if (isMihoyoResume()) return isMihoyoAddButton(button, section);
       const text = button.textContent?.replace(/^[\s\uE000-\uF8FF]+/, '').trim() || '';
       const target = {
         education: /^(?:教育(?:背景|经历|情况|信息)?|学历(?:信息|经历)?|学校)$/,
@@ -688,17 +737,20 @@ export class FormFiller {
         const current = module?.isConnected ? module : findSectionModule(section, internship);
         return Boolean(current && this.countRows(current, section) > before);
       }, 1200);
-      if (!advanced) break;
+      if (!advanced && (!isMihoyoResume() || rowInputs(module).length <= oldInputs.length)) break;
       this.beginChange();
       this.remainingRows++;
       const row = trackAddedRow(module, oldInputs);
       if (row) this.addedRows.push(row);
+      if (!advanced || (isMihoyoResume() && !row)) break;
       module = findSectionModule(section, internship);
       if (!module) break;
     }
   }
 
   private getMatchedFieldType(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): FieldType {
+    const exact = mihoyoField(element);
+    if (exact) return exact;
     const identifiers = FieldMatcher.extractIdentifiers(element);
     return FieldMatcher.matchFieldType(
       identifiers.name,
@@ -866,6 +918,11 @@ export class FormFiller {
       const controls = members.map(field => field.element);
       const identities = new Map(members.map(field => [field.element, field.fieldType]));
       const blocks = members.map(field => {
+        if (isMihoyoResume()) {
+          const row = field.element.closest('.rfe-resume-form-pc-form-list-renderer-content > .ant-row');
+          const local = row && anchors.filter(item => row.contains(item.element));
+          if (local?.length === 1) return local[0].element;
+        }
         if (!anchors.length) return findLogicalFormBlock(field.element, controls, identities);
         let parent = field.element.parentElement;
         for (let depth = 0; parent && parent !== document.body && depth < 10; depth++, parent = parent.parentElement) {
@@ -1068,19 +1125,32 @@ export class FormFiller {
     value: string
   ): Promise<boolean> {
     if (!element.isConnected || element.disabled) return false;
-    const controls = isChoiceControl(element) ? getChoiceGroup(element) : [element];
+    const im = mihoyoIM(element);
+    // 类型在前，撤销按逆序先核对并清除账号，再清除本次选中的微信类型。
+    const controls = im && element === im.account ? [im.kind, element]
+      : isChoiceControl(element) ? getChoiceGroup(element) : [element];
     const before = controls.map(control => this.readUndoValue(control));
+    const checkValidation = isMihoyoResume() && !!element.closest('.ant-form-item:not(.ant-form-item-has-error)');
     try {
+      if (im && element === im.kind) return false;
+      if (isMihoyoResume() && element.id === 'resumeInfo_imList') {
+        if (!im || !await selectMihoyoWechat(im.account, im.kind)) return false;
+        if (!before[0]) this.recordSuccess(im.kind);
+      }
       return await this.writeField(element, value);
     } finally {
       controls.forEach((control, index) => {
         this.rememberChange(control, before[index], this.readUndoValue(control));
       });
+      if (checkValidation && this.previousValues.has(element)) this.initiallyValid.add(element);
     }
   }
 
   private async writeField(element: FormControl, value: string): Promise<boolean> {
     const adaptedValue = this.adaptValueForElement(element, value);
+    if (element instanceof HTMLInputElement && isMihoyoDegree(element)) {
+      return selectMihoyoDegree(element, adaptedValue);
+    }
     if (element instanceof HTMLInputElement && ['radio', 'checkbox'].includes(element.type)) {
       return this.fillChoiceField(element, adaptedValue);
     }

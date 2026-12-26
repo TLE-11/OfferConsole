@@ -19,7 +19,12 @@ export function getChoiceLabel(element: HTMLInputElement): string {
 
 export function getChoiceGroup(element: HTMLInputElement): HTMLInputElement[] {
   const root = element.getRootNode() as Document | ShadowRoot;
-  if (!element.name) return [element];
+  if (!element.name) {
+    const group = element.type === 'radio' && element.closest('.ant-radio-group, [role="radiogroup"]');
+    if (!group) return [element];
+    return Array.from(group.querySelectorAll<HTMLInputElement>('input[type=radio]')).filter(choice =>
+      !choice.name && choice.form === element.form && choice.closest('.ant-radio-group, [role="radiogroup"]') === group);
+  }
   const selector = `input[type="${CSS.escape(element.type)}"][name="${CSS.escape(element.name)}"]`;
   const allChoices = Array.from(root.querySelectorAll<HTMLInputElement>(selector));
   const form = element.form;
@@ -47,6 +52,9 @@ export function getChoiceGroupContainer(element: HTMLInputElement): HTMLElement 
 }
 
 export function getChoiceQuestion(element: HTMLInputElement): string {
+  const antLabel = element.closest('.ant-radio-group')?.closest('.ant-form-item')
+    ?.querySelector('.ant-form-item-label label')?.textContent;
+  if (antLabel?.trim()) return normalizeText(antLabel);
   const root = element.getRootNode() as Document | ShadowRoot;
   const labelledBy = element.getAttribute('aria-labelledby');
   if (labelledBy) {

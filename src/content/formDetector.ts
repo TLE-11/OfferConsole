@@ -3,6 +3,7 @@ import { inspectResumeInputs } from './resumeUpload';
 import { getDateRangeSide, getElementSection } from './formSections';
 import { FieldType } from '../shared/types';
 import { FieldMatcher } from '../utils/fieldMatcher';
+import { isMihoyoAuxiliary, mihoyoField } from './mihoyoResume';
 import {
   getChoiceGroup,
   getChoiceQuestion,
@@ -90,6 +91,7 @@ export class FormDetector {
     if (element instanceof HTMLInputElement && [
       'file', 'password', 'reset', 'image', 'range', 'color',
     ].includes(element.type.toLowerCase())) return;
+    if (isMihoyoAuxiliary(element)) return;
     const mtRange = location.hostname === 'zhaopin.meituan.com'
       && element.matches('input[placeholder="在开始时间"],input[placeholder="结束时间"]')
       && !!element.closest('.work_experience_edit .modal_form');
@@ -163,6 +165,11 @@ export class FormDetector {
       if (mtRange || section && section !== 'personal') confidence = 1;
     }
 
+    const exact = mihoyoField(element);
+    if (exact) {
+      fieldType = exact;
+      confidence = 1;
+    }
     if (confidence >= 0.5 && fieldType !== FieldType.UNKNOWN) {
       this.detectedFields.push({
         element,
