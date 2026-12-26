@@ -6,7 +6,7 @@ import { addControls, findLogicalFormBlock, findSectionModule, getDateRangeSide,
 import { clearMihoyoPeriod, fillMihoyoPeriod, isMihoyoResume, mihoyoPair, mihoyoPresent } from './mihoyoDates';
 import {
   canFillMihoyoWechat, clearMihoyoWechatType, isMihoyoDegree, mihoyoField, mihoyoIM,
-  selectMihoyoDegree, selectMihoyoStudyForm, selectMihoyoWechat,
+  mihoyoSelfDescription, selectMihoyoDegree, selectMihoyoStudyForm, selectMihoyoWechat,
 } from './mihoyoResume';
 import type { DetectedField, FillPreviewItem, LearnedFieldValue, ResumeInfo, UserProfile } from '../shared/types';
 import { canSelectResume, resumeMimeType } from './resumeUpload';
@@ -42,7 +42,6 @@ export interface FillFailure {
   fieldType: string;
   label: string;
   attemptedValue: string;
-  suggestion?: string;
   incompleteRange?: boolean;
 }
 
@@ -491,6 +490,7 @@ export class FormFiller {
     const companies = fields.filter(field => field.fieldType === FieldType.COMPANY);
     const order = companyOrder(companies.map(field => getLogicalControlValue(field.element)), profile.experience.map(job => job.company));
     const jobs = new Map(companies.map((field, index) => [rows.get(field), order[index]]));
+    const companyFields = new Map(companies.map(field => [rows.get(field), field.element]));
     const plan = fields.flatMap(field => {
       const { element } = field;
       const type = field.fieldType as FieldType;
@@ -509,16 +509,33 @@ export class FormFiller {
       const useSnapshot = usesResumeSnapshot(profile) && (education !== undefined || experience !== undefined || project !== undefined
         || type === FieldType.SELF_EVALUATION || type === FieldType.SKILLS);
       const imAccount = isMihoyoResume() && element.id === 'resumeInfo_imList';
-      const learned = imAccount || useSnapshot || profileOnly.has(type) || (learnedRow && Number(learnedRow[2]) !== rowIndex)
+      const localDescription = type === FieldType.SELF_EVALUATION && isMihoyoResume();
+      const learned = imAccount || localDescription || useSnapshot || profileOnly.has(type) || (learnedRow && Number(learnedRow[2]) !== rowIndex)
         ? '' : this.getLearnedValue(entry, profile);
-      const value = education === -1 || experience === -1 || (imAccount && !canFillMihoyoWechat(element)) ? null
+      let value = education === -1 || experience === -1 || (imAccount && !canFillMihoyoWechat(element)) ? null
         : learned || this.getValueForField(type, profile, education, experience, project);
+      let inferredFrom: { element: FormControl; company: string } | undefined;
+      if (!value && type === FieldType.INDUSTRY && isMihoyoResume() && experience !== undefined) {
+        const anchor = companyFields.get(row);
+        const company = profile.experience[experience]?.company?.trim();
+        if (anchor && company && /^(快手|小红书)$/.test(company)) {
+          // 经历匹配可以接受简称；行业推断须由该行的实际公司名精确印证。
+          const current = getLogicalControlValue(anchor);
+          if (!current || current === company) {
+            inferredFrom = { element: anchor, company };
+            value = '互联网';
+          }
+        }
+      }
+      if (!value && localDescription) {
+        const description = mihoyoSelfDescription(profile);
+        if (description && 'maxLength' in element && (element.maxLength < 0 || description.length <= element.maxLength)) {
+          value = description;
+        }
+      }
       if (type === FieldType.GPA && /[／/].*满分/.test(element.getAttribute('placeholder') || '')
         && !value?.includes('/')) return [];
-      const company = experience === undefined ? '' : profile.experience[experience]?.company;
-      const suggestion = !value && isMihoyoResume() && type === FieldType.INDUSTRY && /^(快手|小红书)$/.test(company || '')
-        ? '互联网' : undefined;
-      return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false, suggestion }];
+      return [{ element, fieldType: type, value, side: getDateRangeSide(element), incompleteRange: false, inferredFrom }];
     });
     // 日期必须来自同一行。已填一端的受控区间不能通过覆盖两端来补齐。
     for (const entry of plan) {
@@ -544,13 +561,17 @@ export class FormFiller {
   ): Promise<void> {
     const plan = this.buildFillPlan(fields, profile, learnedValues);
     // 范围控件先填结束端，避免触发“开始时间不能晚于结束时间”校验。
-    plan.sort((a, b) => Number(b.side === 'end') - Number(a.side === 'end'));
+    plan.sort((a, b) => Number(!!a.inferredFrom) - Number(!!b.inferredFrom) || Number(b.side === 'end') - Number(a.side === 'end'));
     const handled = new Set<FormControl>();
     const pendingMonths: Array<{ pair: HTMLInputElement[]; box: HTMLInputElement; start: string }> = [];
-    for (const { element, fieldType, value, incompleteRange, suggestion } of plan) {
+    for (const { element, fieldType, value, incompleteRange, inferredFrom } of plan) {
       if (handled.has(element)) continue;
       if (skip?.has(element) || !element.isConnected || getLogicalControlValue(element)) continue;
       try {
+        if (inferredFrom && (!inferredFrom.element.isConnected || getLogicalControlValue(inferredFrom.element) !== inferredFrom.company)) {
+          this.recordFailure(element, '', fieldType);
+          continue;
+        }
         if (incompleteRange) {
           this.recordFailure(element, '', fieldType, '', true);
           continue;
@@ -588,7 +609,7 @@ export class FormFiller {
         } else if (element instanceof HTMLInputElement && element.type === 'radio' && this.isRadioGroupSatisfied(element)) {
           this.failures.delete(element);
         } else {
-          this.recordFailure(element, value || '', fieldType, '', false, suggestion);
+          this.recordFailure(element, value || '', fieldType);
         }
       } catch (error) {
         if (element.isConnected) this.recordFailure(element, value || '', fieldType);
@@ -627,7 +648,6 @@ export class FormFiller {
     fieldType: string,
     labelOverride = '',
     incompleteRange = false,
-    suggestion?: string,
   ): void {
     const root = element.getRootNode() as Document | ShadowRoot;
     const label = labelOverride
@@ -644,7 +664,6 @@ export class FormFiller {
       fieldType,
       label: getChineseFieldLabel(label || fieldType, fieldType),
       attemptedValue,
-      suggestion,
       incompleteRange,
     });
   }

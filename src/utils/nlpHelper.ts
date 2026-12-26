@@ -5,7 +5,7 @@ import type {
   ExperienceInfo,
   ProjectInfo,
 } from '../shared/types';
-import { normalizeBirthDateValue, normalizePoliticalStatusValue } from '../shared/personal.ts';
+import { githubHomepage, normalizeBirthDateValue, normalizePoliticalStatusValue } from '../shared/personal.ts';
 
 /** 简历章节类型 */
 export type SectionKind =
@@ -24,6 +24,8 @@ export interface ResumeSection {
   title: string;
   lines: string[];
 }
+
+const GITHUB_FIELD = /^github\s*(?:(?:账号|用户名|主页|个人主页)\s*)?[:：]\s*(.*)$/i;
 
 /**
  * 章节标题识别规则。顺序有意义：先匹配更具体的标题
@@ -62,8 +64,9 @@ export class NLPHelper {
     let current: ResumeSection = { kind: 'basic', title: '', lines: [] };
 
     for (const rawLine of text.split('\n')) {
-      // 去掉列表符号、下划线装饰与首尾空白
-      const line = rawLine.replace(/^[\s\-*•·|]+/, '').replace(/[\s_=—–-]+$/, '').trim();
+      // GitHub 账号尾部的符号也需要校验，不能当作装饰裁掉后指向另一个用户。
+      const item = rawLine.replace(/^[\s\-*•·|]+/, '').trimEnd();
+      const line = current.kind === 'basic' && GITHUB_FIELD.test(item) ? item : item.replace(/[\s_=—–-]+$/, '');
       if (!line) continue;
 
       const heading = line.replace(/^#+\s*/, '').replace(/[:：]$/, '').replace(/\s+/g, '');
@@ -621,6 +624,23 @@ export class NLPHelper {
     const basic = sections.filter(s => s.kind === 'basic').flatMap(s => s.lines).join('\n');
     Object.assign(personal, this.extractUnlabeledFields(hasSections ? basic : text));
     Object.assign(personal, this.extractLabeledFields(text));
+
+    // 仅识别页眉里独立的本人资料，项目下的仓库链接、团队介绍不能进入自述。
+    const header: string[] = [];
+    for (const line of basic.split('\n').slice(0, 12)) {
+      if (/紧急联系|推荐人|介绍人|监护人|家庭成员|导师|亲属|父亲|母亲|项目|团队|开源|参考人/.test(line)) break;
+      header.push(line);
+    }
+    const github = githubHomepage(header.flatMap(line => line.match(GITHUB_FIELD)?.slice(1) || []));
+    if (github) personal.homepage = github;
+    for (const line of header) {
+      const direction = line.match(/^求职方向\s*[:：]\s*([^|｜@]{1,80})$/)?.[1];
+      if (direction) personal.jobDirection = direction;
+      const availability = line.replace(/^到岗及实习时间\s*[:：]\s*/, '').replace(/\s*[|｜]\s*/g, '，').replace(/，$/, '');
+      if (/^(?:随时|立即|面试通过后?即可)到岗(?:，可实习\d{1,2}个月(?:以上)?)?(?:[，,]每周(?:到岗|可实习)?[1-7]天)?$/.test(availability)) {
+        personal.availability = availability;
+      }
+    }
 
     if (!personal.name) {
       const nameFromTitle = this.inferName(text);

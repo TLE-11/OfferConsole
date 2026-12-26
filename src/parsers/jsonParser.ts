@@ -1,4 +1,10 @@
 import type { ParsedResumeData, PersonalInfo } from '../shared/types';
+import { githubHomepage } from '../shared/personal.ts';
+
+/** JSON 简历自带结构，无需再经 LLM/正则推断 */
+export function isStructuredType(fileType: string): boolean {
+  return fileType.toLowerCase().replace('.', '') === 'json';
+}
 
 /**
  * 简历 JSON 解析器
@@ -58,6 +64,7 @@ const profileLabels = new Map<string, keyof PersonalInfo>([
   ['个人主页', 'homepage'], ['作品链接', 'portfolioUrl'],
   ['个人主页(B站/微博/GitHub)', 'homepage'], ['作品链接(百度云/微盘)', 'portfolioUrl'],
   ['自我评价', 'selfEvaluation'], ['自我描述', 'selfEvaluation'],
+  ['求职方向', 'jobDirection'], ['到岗及实习时间', 'availability'],
 ]);
 
 export function parseResumeJSON(jsonText: string): ParsedResumeData {
@@ -92,7 +99,7 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
   };
 
   for (const key of ['lastNamePinyin', 'firstNamePinyin', 'nickname', 'homepage', 'portfolioUrl',
-    'hometown', 'wechat', 'gender', 'ethnicity'] as const) {
+    'hometown', 'wechat', 'gender', 'ethnicity', 'jobDirection', 'availability'] as const) {
     const value = text(basic[key]) || text(info[key]);
     if (value) personal[key] = value;
   }
@@ -103,12 +110,18 @@ export function parseResumeJSON(jsonText: string): ParsedResumeData {
   }
 
   // 只匹配完整标签。括号可能标明资料属于父母、推荐人或紧急联系人。
+  const githubFields = [text(basic.github), text(info.github)];
   for (const field of Array.isArray(basic.customFields) ? basic.customFields : []) {
     const label = text(field?.label).normalize('NFKC').replace(/\s+/g, '');
     const key = profileLabels.get(label);
     const value = text(field?.value);
+    if (/^github(?:账号|用户名|主页|个人主页)?$/i.test(label)) githubFields.push(value);
     if (!key || !value || personal[key]) continue;
     personal[key] = key === 'selfEvaluation' ? stripHtml(value) : value;
+  }
+  if (!personal.homepage) {
+    const homepage = githubHomepage(githubFields);
+    if (homepage) personal.homepage = homepage;
   }
 
   // 注意：不按 visible 过滤。visible=false 只表示该条目在简历排版中被隐藏，

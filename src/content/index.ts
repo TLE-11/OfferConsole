@@ -901,8 +901,6 @@ function showFailureReview(failures: FillFailure[]): void {
     label.style.cssText = 'margin-bottom:7px;font-weight:700;color:#163b43;';
     reason.textContent = failure.incompleteRange
       ? '请在网页上补全这段经历的起止时间，插件已保留原值。'
-      : failure.suggestion
-      ? '根据当前实习单位推荐“' + failure.suggestion + '”，确认后才会填写。'
       : failure.attemptedValue
       ? `已尝试“${failure.attemptedValue.slice(0, 80)}”，但网页没有接受。`
       : '个人资料中没有找到这个问题的答案，请补充。';
@@ -920,7 +918,7 @@ function showFailureReview(failures: FillFailure[]): void {
       }
       input.value = options.includes(failure.attemptedValue) ? failure.attemptedValue : '';
     } else {
-      input.value = failure.attemptedValue || failure.suggestion || '';
+      input.value = failure.attemptedValue || '';
       input.placeholder = `请输入“${failure.label || '该字段'}”的答案`;
       const sourceType = failure.element instanceof HTMLInputElement ? failure.element.type : '';
       input.type = sourceType === 'date' || sourceType === 'month' ? sourceType : 'text';

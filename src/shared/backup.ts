@@ -56,7 +56,7 @@ function validateOptionalObjectArray(value: unknown, fields: string[]): boolean 
 const personalFields = [
   'name', 'gender', 'birthDate', 'phone', 'email', 'wechat', 'idCard',
   'politicalStatus', 'ethnicity', 'hometown', 'currentAddress', 'selfEvaluation',
-  'lastNamePinyin', 'firstNamePinyin', 'nickname', 'homepage', 'portfolioUrl',
+  'lastNamePinyin', 'firstNamePinyin', 'nickname', 'homepage', 'portfolioUrl', 'jobDirection', 'availability',
 ];
 const educationFields = [
   'id', 'school', 'schoolAddress', 'college', 'educationType', 'major', 'majorCategory', 'degree',

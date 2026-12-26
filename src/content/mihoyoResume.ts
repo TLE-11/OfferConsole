@@ -1,4 +1,4 @@
-import { FieldType } from '../shared/types';
+import { FieldType, type ResumeVariant, type UserProfile } from '../shared/types';
 import { FieldMatcher } from '../utils/fieldMatcher';
 import { getChoiceLabel, getLogicalControlValue, normalizeComparable, type FormControl } from './controlSemantics';
 import { isMihoyoResume, mihoyoPair, mihoyoPresent } from './mihoyoDates';
@@ -19,6 +19,38 @@ const internship = new Map([
   ['companyName', FieldType.COMPANY], ['jobTitle', FieldType.POSITION], ['summary', FieldType.DESCRIPTION],
   ['industry', FieldType.INDUSTRY], ['companyAddress', FieldType.WORK_LOCATION],
 ]);
+
+// 只用所选简历的短字段组织自述，不从工作长文中猜测成果，也不回写个人资料。
+export function mihoyoSelfDescription(profile: UserProfile): string | undefined {
+  // 方向和到岗时间已按本次选择过滤。未选简历时，resume 仍可能指向默认文件。
+  const { personal } = profile;
+  // 只取快照中的经历，避开为兼容旧简历而补入的设置页经历。
+  const selected = (profile.resume as ResumeVariant | undefined)?.parsedProfile;
+  const experience = selected?.experience ?? profile.experience;
+  const short = (text?: string) => {
+    const value = text?.trim().replace(/[。；]+$/, '') || '';
+    return value.length <= 80 && !/[\r\n<>@]|https?:|\d{7,}/i.test(value) ? value : '';
+  };
+  const direction = short(personal.jobDirection).replace(/\s+[/／]\s*/g, '、');
+  const availability = short(personal.availability);
+  if (!direction && !availability) return;
+  const jobs = experience.flatMap(job => {
+    const company = short(job.company);
+    const position = short(job.position);
+    const role = /^(.{1,32}实习生)(?:[（(]([^（）()]{1,24})方向[）)])?$/.exec(position);
+    if (!role || !company || company.length > 40) return [];
+    return [{ company, position, title: role[1], focus: role[2] }];
+  }).slice(0, 2);
+  if (!jobs.length) return;
+  const [a, b] = jobs;
+  const spaced = (text: string) => /^[A-Za-z]/.test(text) ? ' ' + text : text;
+  let intro = '我' + jobs.map(job => '在' + job.company + '担任' + spaced(job.position)).join('，') + '。';
+  if (b && a.company !== b.company && a.title === b.title && a.focus && b.focus && a.focus !== b.focus) {
+    intro = '我在' + a.company + '和' + b.company + '担任' + spaced(a.title)
+      + '，分别参与' + a.focus + '和' + b.focus + '相关工作。';
+  }
+  return intro + (direction ? '求职方向为' + spaced(direction) + '。' : '') + (availability ? availability + '。' : '');
+}
 
 // 一行内的学校所在地、所在行业和工作地点不能按相邻的学校或公司名匹配。
 export function mihoyoField(element: FormControl, identifiers?: ReturnType<typeof FieldMatcher.extractIdentifiers>) {

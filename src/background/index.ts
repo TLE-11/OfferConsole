@@ -88,6 +88,7 @@ import {
 } from './visualRegionFill.ts';
 import { areEquivalentDates } from '../utils/dateValue.ts';
 import { withNamePinyin } from './namePinyin.ts';
+import { parseStoredResumeText, withMihoyoResumeDetails } from './resumeSnapshot.ts';
 import { ensureContentScriptForTab } from './contentScriptConnection.ts';
 import {
   buildProfileForResume,
@@ -270,7 +271,8 @@ export async function handleMessage(
     case 'GET_USER_PROFILE': {
       const result = await handleGetUserProfile();
       if (message.payload?.withNamePinyin && result.data) {
-        result.data = withNamePinyin(result.data, message.payload.resumeId);
+        const { resumeId } = message.payload;
+        result.data = withNamePinyin(withMihoyoResumeDetails(result.data, resumeId), resumeId);
       }
       return result;
     }
@@ -838,12 +840,12 @@ async function ensureResumeProfileSnapshots(profile: UserProfile): Promise<UserP
     try {
       const migrated = {
         ...resume,
-        parsedProfile: createResumeProfileSnapshot(NLPHelper.parseResumeText(resume.parsedText)),
+        parsedProfile: createResumeProfileSnapshot(parseStoredResumeText(resume.fileType, resume.parsedText)),
       };
       changed = true;
       return migrated;
-    } catch (error) {
-      console.warn(`Failed to migrate parsed profile for ${resume.fileName}:`, error);
+    } catch {
+      console.warn('Failed to migrate a stored resume profile.');
       return resume;
     }
   });
